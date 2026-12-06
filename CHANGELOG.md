@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 2.8 — 2026-12-06
+- EN: APK install: on INSTALL_FAILED_VERIFICATION_FAILURE/TIMEOUT the script lists the package verifiers, offers to turn off ADB install verification (verifier_verify_adb_installs=0, package_verifier_enable=0) and retries (also for F-Droid downloads); menu 8 → 6 turns it back on; a hint if the firmware still refuses.
+- RU: Установка APK: при INSTALL_FAILED_VERIFICATION_FAILURE/TIMEOUT скрипт показывает верификаторы пакетов, предлагает отключить проверку установок через ADB (verifier_verify_adb_installs=0, package_verifier_enable=0) и повторяет установку (в том числе из F-Droid); меню 8 → 6 включает проверку обратно; подсказка, если прошивка всё равно запрещает.
+
 ## 2.7 — 2026-12-06
 - EN: Menu 8 — APK installation: files from the PC (.apk, split .apks/.xapk/.apkm via install-multiple, folders), optional -g, explained install errors and an offered downgrade; F-Droid downloads (Termux + Termux:Boot preset or any package; suggested version with fallbacks to other published builds); app removal and list. CLI: `smt156.sh apk <files…>`. Menu 7 offers to install missing Termux apps from F-Droid. README 5.4.
 - RU: Меню 8 — установка APK: файлы с ПК (.apk, разделённые .apks/.xapk/.apkm через install-multiple, папки), по желанию -g, понятные ошибки установки и предложение понизить версию; загрузка из F-Droid (готовый набор Termux + Termux:Boot или любой пакет; рекомендуемая версия с запасными вариантами); удаление и список приложений. Командная строка: `smt156.sh apk <файлы…>`. Меню 7 предлагает поставить недостающие приложения Termux из F-Droid. README 5.4.

@@ -20,7 +20,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="2.7"
+VERSION="2.8"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -2120,7 +2120,19 @@ apk_explain() { # apk_explain <adb install output> — a plain explanation of th
     *INSUFFICIENT_STORAGE*) echo "  Not enough storage on the panel." ;;
     *INVALID_APK*|*PARSE_FAILED*) echo "  The file is damaged or is not an APK." ;;
     *MISSING_SPLIT*)        echo "  This is a split app: all parts are needed (.apks/.xapk/.apkm or a folder with base.apk and split_*.apk)." ;;
+    *VERIFICATION_FAILURE*|*VERIFICATION_TIMEOUT*)
+                            echo "  The package verifier rejected the installation (app verification for installs over ADB)." ;;
   esac
+}
+
+apk_verify_off() { # turn off verification of installs over ADB (asks once per session)
+  [[ "${APK_VERIFY_OFF:-}" == done ]] && return 1
+  echo "  Verifiers on the panel: $(ash cmd package query-receivers --brief -a android.intent.action.PACKAGE_NEEDS_VERIFICATION 2>/dev/null | grep -v '^No' | awk -F/ 'NF>1{print $1}' | sort -u | tr '\n' ' ')"
+  echo "  Now: verifier_verify_adb_installs=$(ash settings get global verifier_verify_adb_installs), package_verifier_enable=$(ash settings get global package_verifier_enable)"
+  yes_no "Turn off app verification for installs over ADB and retry? (restore: menu 8 → 6)" || return 1
+  ash settings put global verifier_verify_adb_installs 0
+  ash settings put global package_verifier_enable 0
+  APK_VERIFY_OFF=done; ok "Verification of installs over ADB is off"
 }
 
 apk_install_one() { # apk_install_one <file.apk|.apks|.xapk|.apkm|folder> — with flags from APK_FLAGS
@@ -2142,10 +2154,28 @@ apk_install_one() { # apk_install_one <file.apk|.apks|.xapk|.apkm|folder> — wi
   if grep -q Success <<<"$out"; then echo "${G}ok${N}"; return 0; fi
   echo "${R}error${N}: $(grep -oE 'INSTALL_[A-Z_]+|Failure \[[^]]*\]' <<<"$out" | head -1)"
   apk_explain "$out"
+  if [[ "$out" == *VERIFICATION_FAILURE* || "$out" == *VERIFICATION_TIMEOUT* ]]; then
+    if apk_verify_off; then apk_install_one "$f"; return; fi
+    [[ "${APK_VERIFY_OFF:-}" == done ]] && apk_verify_hint
+    return 1
+  fi
   if [[ "$out" == *VERSION_DOWNGRADE* ]] && yes_no "Install with a version downgrade (-d)?"; then
     APK_FLAGS+=(-d); apk_install_one "$f"; local rc=$?; unset 'APK_FLAGS[-1]'; return $rc
   fi
   return 1
+}
+
+apk_verify_hint() { # verification is already off, but the install is still rejected
+  warn "ADB verification is already off, but the install is still refused — a restriction of the vendor firmware."
+  echo "  Options: install the APK on the panel itself through a file manager (allow «Install unknown apps»),"
+  echo "  ask the seller how to lift the restriction, or look at the verifiers: adb shell dumpsys package | grep -A3 -i verifier"
+}
+
+apk_verify_restore() {
+  connect_panel || return
+  ash settings put global verifier_verify_adb_installs 1
+  ash settings put global package_verifier_enable 1
+  APK_VERIFY_OFF=""; ok "Verification of installs over ADB is on again"
 }
 
 apk_install_files() {
@@ -2186,6 +2216,10 @@ print(" ".join(dict.fromkeys(str(x) for x in c if x)))' 2>/dev/null)
       out=$(a install "${APK_FLAGS[@]}" "$d/${pkg}_$code.apk" 2>&1)
       if grep -q Success <<<"$out"; then ok "$pkg (versionCode $code) installed"; done=yes; break; fi
       grep -q NO_MATCHING_ABIS <<<"$out" && continue            # a build for another CPU — try the next one
+      if grep -qE 'VERIFICATION_(FAILURE|TIMEOUT)' <<<"$out" && apk_verify_off; then
+        out=$(a install "${APK_FLAGS[@]}" "$d/${pkg}_$code.apk" 2>&1)
+        if grep -q Success <<<"$out"; then ok "$pkg (versionCode $code) installed"; done=yes; break; fi
+      fi
       err "$pkg: $(grep -oE 'INSTALL_[A-Z_]+' <<<"$out" | head -1)"; apk_explain "$out"; break
     done
     [[ $done == yes ]] || { [[ -z "${out:-}" ]] && err "$pkg: no build could be downloaded"; bad=$((bad+1)); }
@@ -2223,6 +2257,7 @@ menu_apk() {
   echo "  3) Install from F-Droid by package name"
   echo "  4) Remove an app"
   echo "  5) List installed apps"
+  echo "  6) Turn verification of installs over ADB back on (if it was turned off)"
   echo "  0) Back"
   case "$(ask "Choice" 1)" in
     1) apk_install_files ;;
@@ -2230,6 +2265,7 @@ menu_apk() {
     3) local p; p=$(ask "Package(s) separated by spaces, e.g. com.termux.api"); [[ -n "$p" ]] && fdroid_install $p ;;
     4) apk_uninstall ;;
     5) apk_list ;;
+    6) apk_verify_restore ;;
     *) return ;;
   esac
 }

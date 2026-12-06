@@ -20,7 +20,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="2.7"
+VERSION="2.8"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- язык интерфейса: --lang ru|en, SMT156_LANG или локаль системы ($LANG)
 THIS_LANG=ru
@@ -2120,7 +2120,19 @@ apk_explain() { # apk_explain <вывод adb install> — понятное об
     *INSUFFICIENT_STORAGE*) echo "  На панели не хватает места." ;;
     *INVALID_APK*|*PARSE_FAILED*) echo "  Файл повреждён или это не APK." ;;
     *MISSING_SPLIT*)        echo "  Это разделённое приложение: нужны все части (.apks/.xapk/.apkm или папка с base.apk и split_*.apk)." ;;
+    *VERIFICATION_FAILURE*|*VERIFICATION_TIMEOUT*)
+                            echo "  Установку отклонил верификатор пакетов (проверка приложений при установке через ADB)." ;;
   esac
+}
+
+apk_verify_off() { # отключить проверку установок через ADB (один раз за сеанс спрашивает)
+  [[ "${APK_VERIFY_OFF:-}" == done ]] && return 1
+  echo "  Верификаторы на панели: $(ash cmd package query-receivers --brief -a android.intent.action.PACKAGE_NEEDS_VERIFICATION 2>/dev/null | grep -v '^No' | awk -F/ 'NF>1{print $1}' | sort -u | tr '\n' ' ')"
+  echo "  Сейчас: verifier_verify_adb_installs=$(ash settings get global verifier_verify_adb_installs), package_verifier_enable=$(ash settings get global package_verifier_enable)"
+  yes_no "Отключить проверку приложений при установке через ADB и повторить? (вернуть: меню 8 → 6)" || return 1
+  ash settings put global verifier_verify_adb_installs 0
+  ash settings put global package_verifier_enable 0
+  APK_VERIFY_OFF=done; ok "Проверка установок через ADB отключена"
 }
 
 apk_install_one() { # apk_install_one <файл.apk|.apks|.xapk|.apkm|папка> — с флагами из APK_FLAGS
@@ -2142,10 +2154,28 @@ apk_install_one() { # apk_install_one <файл.apk|.apks|.xapk|.apkm|папка
   if grep -q Success <<<"$out"; then echo "${G}ok${N}"; return 0; fi
   echo "${R}ошибка${N}: $(grep -oE 'INSTALL_[A-Z_]+|Failure \[[^]]*\]' <<<"$out" | head -1)"
   apk_explain "$out"
+  if [[ "$out" == *VERIFICATION_FAILURE* || "$out" == *VERIFICATION_TIMEOUT* ]]; then
+    if apk_verify_off; then apk_install_one "$f"; return; fi
+    [[ "${APK_VERIFY_OFF:-}" == done ]] && apk_verify_hint
+    return 1
+  fi
   if [[ "$out" == *VERSION_DOWNGRADE* ]] && yes_no "Установить с понижением версии (-d)?"; then
     APK_FLAGS+=(-d); apk_install_one "$f"; local rc=$?; unset 'APK_FLAGS[-1]'; return $rc
   fi
   return 1
+}
+
+apk_verify_hint() { # проверка уже отключена, а установку всё равно отклоняют
+  warn "Проверка ADB уже отключена, но установку всё равно запрещают — ограничение прошивки производителя."
+  echo "  Варианты: поставить APK на самой панели через файловый менеджер (разрешить «Установку неизвестных приложений»),"
+  echo "  выяснить у продавца, как снять ограничение, или посмотреть верификаторы: adb shell dumpsys package | grep -A3 -i verifier"
+}
+
+apk_verify_restore() {
+  connect_panel || return
+  ash settings put global verifier_verify_adb_installs 1
+  ash settings put global package_verifier_enable 1
+  APK_VERIFY_OFF=""; ok "Проверка установок через ADB снова включена"
 }
 
 apk_install_files() {
@@ -2186,6 +2216,10 @@ print(" ".join(dict.fromkeys(str(x) for x in c if x)))' 2>/dev/null)
       out=$(a install "${APK_FLAGS[@]}" "$d/${pkg}_$code.apk" 2>&1)
       if grep -q Success <<<"$out"; then ok "$pkg (versionCode $code) установлен"; done=yes; break; fi
       grep -q NO_MATCHING_ABIS <<<"$out" && continue            # сборка под другой процессор — пробуем следующую
+      if grep -qE 'VERIFICATION_(FAILURE|TIMEOUT)' <<<"$out" && apk_verify_off; then
+        out=$(a install "${APK_FLAGS[@]}" "$d/${pkg}_$code.apk" 2>&1)
+        if grep -q Success <<<"$out"; then ok "$pkg (versionCode $code) установлен"; done=yes; break; fi
+      fi
       err "$pkg: $(grep -oE 'INSTALL_[A-Z_]+' <<<"$out" | head -1)"; apk_explain "$out"; break
     done
     [[ $done == yes ]] || { [[ -z "${out:-}" ]] && err "$pkg: ни одну сборку не удалось скачать"; bad=$((bad+1)); }
@@ -2223,6 +2257,7 @@ menu_apk() {
   echo "  3) Установить из F-Droid по имени пакета"
   echo "  4) Удалить приложение"
   echo "  5) Список установленных приложений"
+  echo "  6) Снова включить проверку установок через ADB (если отключали)"
   echo "  0) Назад"
   case "$(ask "Выбор" 1)" in
     1) apk_install_files ;;
@@ -2230,6 +2265,7 @@ menu_apk() {
     3) local p; p=$(ask "Пакет(ы) через пробел, например com.termux.api"); [[ -n "$p" ]] && fdroid_install $p ;;
     4) apk_uninstall ;;
     5) apk_list ;;
+    6) apk_verify_restore ;;
     *) return ;;
   esac
 }
