@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 1.6 — 2026-12-06
+- EN: Loader-mode backup: works when the panel is already in Loader (stuck on the logo) without ADB; USB and permission checks (lsusb, "Creating Comm Object failed"); udev rule or sudo for rkdeveloptool; MaskROM with MiniLoaderAll.bin; sector count from "Flash Size: N MB"; menu 1 → 5 USB check with hints; retry instead of a hard 60 s timeout.
+- RU: Бэкап в режиме Loader: работает, если панель уже в Loader (висит на логотипе) и ADB нет; проверка USB и прав (lsusb, «Creating Comm Object failed»); правило udev или sudo для rkdeveloptool; MaskROM с MiniLoaderAll.bin; число секторов из «Flash Size: N MB»; меню 1 → 5 — проверка USB с подсказками; повтор вместо жёсткого тайм-аута 60 с.
+
 ## 1.5 — 2026-12-06
 - EN: bellows (Zigbee network backup, menu 6 → 5) works on Python 3.14: run through a wrapper that creates the asyncio event loop; hints for common bellows errors; empty backup files are removed.
 - RU: bellows (бэкап сети Zigbee, меню 6 → 5) работает на Python 3.14: запуск через обёртку, создающую цикл событий asyncio; подсказки по типичным ошибкам bellows; пустые файлы бэкапа удаляются.

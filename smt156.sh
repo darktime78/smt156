@@ -18,7 +18,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="1.5"
+VERSION="1.6"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -180,31 +180,109 @@ rexec_out() {
 }
 
 # ---------------------------------------------------------- rkdeveloptool / Loader
+RK_SUDO=""          # "sudo" if there are no permissions on the Rockchip USB device
+rk() { if [[ -n "$RK_SUDO" ]]; then sudo rkdeveloptool "$@"; else rkdeveloptool "$@"; fi; }
 rk_check() {
   need rkdeveloptool "yay -S rkdeveloptool-git" || return 1
-  if ! rkdeveloptool -h 2>&1 | grep -q "ReadLBA"; then
+  if ! grep -q "ReadLBA" <<<"$(rkdeveloptool -h 2>&1)"; then
     err "rkdeveloptool with long commands (pine64) is installed. rkdeveloptool-git (AUR) is required."; return 1
   fi
 }
+rk_usb() { # lsusb line of the Rockchip device (VID 2207) or empty
+  have lsusb && lsusb -d 2207: 2>/dev/null | head -1
+}
+rk_usb_node() { # /dev/bus/usb/BBB/DDD of the Rockchip device
+  local l; l=$(rk_usb)
+  [[ "$l" =~ Bus\ ([0-9]+)\ Device\ ([0-9]+) ]] && echo "/dev/bus/usb/${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+}
+rk_udev_rule() { # udev rule: access to Rockchip devices without sudo
+  local f=/etc/udev/rules.d/99-rk-rockusb.rules
+  printf '%s\n' '# Rockchip Loader/MaskROM (rkdeveloptool) — added by smt156.sh' \
+    'SUBSYSTEM=="usb", ATTR{idVendor}=="2207", MODE="0666", GROUP="users", TAG+="uaccess"' | sudo tee "$f" >/dev/null || return 1
+  sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=2207
+  ok "udev rule: $f"
+}
+rk_access() { # check permissions on the USB device; udev or sudo if needed
+  RK_SUDO=""
+  local n; n=$(rk_usb_node)
+  if [[ -n "$n" && ! -w "$n" ]] || rk_noaccess; then
+    warn "No permissions on the Rockchip USB device${n:+ ($n)}: without them rkdeveloptool sees the panel but cannot read the memory."
+    echo "  1) Install a udev rule (recommended, once; needs sudo)"
+    echo "  2) Run rkdeveloptool through sudo in this session"
+    if [[ "$(ask "Choice" 1)" == 1 ]] && rk_udev_rule; then
+      sleep 2; n=$(rk_usb_node)
+      if [[ -n "$n" && -w "$n" ]] && ! rk_noaccess; then ok "Access to the panel is OK"; return 0; fi
+      warn "The rule is installed but did not apply to the already connected device — using sudo."
+      echo "  (next time reconnect the USB cable — sudo will not be needed)"
+    fi
+    RK_SUDO=sudo
+    sudo -v || return 1
+    rk_noaccess && { err "Even with sudo rkdeveloptool cannot open the device."; return 1; }
+  fi
+  return 0
+}
+rk_noaccess() { grep -qiE 'Comm Object failed|LIBUSB_ERROR_ACCESS|open.*fail' <<<"$(rk rfi 2>&1)"; }
+rk_mode() { rk ld 2>/dev/null | grep -oE 'Mode=[A-Za-z]+' | head -1 | cut -d= -f2; }
+rk_help() { # why the PC does not see the panel in Loader and what to do
+  say "USB check"
+  local l; l=$(rk_usb)
+  if [[ -n "$l" ]]; then ok "The PC sees a Rockchip device: $l"
+    echo "  rkdeveloptool ld: $(rk ld 2>&1 | head -1)"
+  elif have lsusb; then warn "The PC does not see a Rockchip device (VID 2207) on USB."
+  else warn "No lsusb (sudo pacman -S usbutils) — USB check skipped."; fi
+  adb devices 2>/dev/null | grep -qw device && echo "  ADB sees a device: the panel seems to have booted Android, not Loader."
+  cat <<EOF
+
+${B}What the screen means:${N} in Loader mode the boot logo stays on the panel — this is normal.
+A black screen with USB connected is most likely MaskROM.
+
+${B}If the PC does not see the panel:${N}
+  • a USB-C data cable, directly into a PC port (no hub), into the panel's USB-C port
+    (USB-A ports on the panel are host-only, Loader does not work through them);
+  • after plugging the cable wait 5 s and check: lsusb | grep 2207  (2207:350a — RK3566);
+  • if «reboot loader» did not work: power off (PoE/12 V), hold the Recovery/Update
+    button (if the panel has a hidden one), apply power, hold for 5 s.
+
+${B}Return the panel to Android:${N} sudo rkdeveloptool rd  or power it off and on.
+${B}If Loader still does not work:${N} menu 1 → 1 (network/USB via ADB with root) also reads the whole eMMC
+and is fine for a firmware rollback; only the userdata data differs (see menu 1 → 4).
+EOF
+}
 wait_loader() {
   local i
-  for i in $(seq 1 60); do
-    if rkdeveloptool ld 2>/dev/null | grep -qE "Mode=(Loader|Maskrom)"; then
-      rkdeveloptool ld 2>/dev/null | grep -q "Mode=Maskrom" && warn "Device is in MaskROM mode (not Loader)!"
-      ok "$(rkdeveloptool ld 2>/dev/null | head -1)"; return 0
-    fi
-    sleep 1
+  while :; do
+    for i in $(seq 1 90); do
+      if rk ld 2>/dev/null | grep -qE "Mode=(Loader|Maskrom)"; then ok "$(rk ld 2>/dev/null | head -1)"; return 0; fi
+      if (( i > 40 )) && adb devices 2>/dev/null | grep -qw device; then
+        warn "The panel booted Android instead of Loader — the firmware does not support «reboot loader»."; break
+      fi
+      (( i % 15 == 0 )) && echo "  …waiting for a Rockchip device on USB ($i s)"
+      sleep 1
+    done
+    err "The PC does not see the panel in Loader mode."
+    rk_help
+    yes_no "Check again (after fixing the cable/button)?" || return 1
   done
-  err "Panel did not enter Loader mode within 60 s."; return 1
 }
 to_loader() {
   rk_check || return 1
-  if rkdeveloptool ld 2>/dev/null | grep -q "Mode="; then ok "Panel is already in Loader/MaskROM mode"; return 0; fi
-  say "Switching the panel to Loader mode (USB cable must be connected to the PC)"
-  if adb_alive; then a reboot loader >/dev/null 2>&1
-  else connect_panel usb && a reboot loader >/dev/null 2>&1; fi
-  SERIAL=""; LINK=""; ROOT=""
-  wait_loader
+  if rk ld 2>/dev/null | grep -q "Mode="; then ok "Panel is already in Loader/MaskROM mode"
+  else
+    say "Switching the panel to Loader mode (USB cable must be connected to the PC)"
+    if adb_alive; then a reboot loader >/dev/null 2>&1
+    else connect_panel usb && a reboot loader >/dev/null 2>&1; fi
+    SERIAL=""; LINK=""; ROOT=""
+    wait_loader || return 1
+  fi
+  rk_access || return 1
+  if [[ "$(rk_mode)" == Maskrom ]]; then
+    warn "The panel is in MaskROM mode: first the MiniLoaderAll.bin loader (from the RK3566 firmware file) must be loaded into RAM."
+    local ml; ml=$(find "$WORKDIR" -maxdepth 5 -iname 'MiniLoaderAll*.bin' 2>/dev/null | head -1)
+    ml=$(ask "Path to MiniLoaderAll.bin" "$ml"); ml="${ml/#\~/$HOME}"
+    [[ -f "$ml" ]] || { err "File not found. Unpack the firmware (menu 3 → 1) or take the RK3566 loader from rkbin."; return 1; }
+    rk db "$ml" || { err "Loader not accepted"; return 1; }
+    sleep 2; ok "Mode: $(rk_mode)"
+  fi
 }
 
 byname() { # ls -l /dev/block/by-name (as root if unreadable without it)
@@ -433,21 +511,27 @@ backup_adb_full() { # over network or USB, root required
 backup_loader() { # USB, Loader mode, no root needed
   local d="$1"
   to_loader || return 1
-  rkdeveloptool rfi | tee "$d/flash-info.txt"
-  rkdeveloptool ppt | tee "$d/partition-table.txt"
-  local sectors; sectors=$(grep -oE '[0-9]+ Sectors' "$d/flash-info.txt" | head -1 | cut -d' ' -f1)
+  rk rfi 2>&1 | tee "$d/flash-info.txt"
+  rk ppt 2>&1 | tee "$d/partition-table.txt"
+  local sectors mb; sectors=$(grep -oE '[0-9]+ Sectors' "$d/flash-info.txt" | head -1 | cut -d' ' -f1)
   if [[ -z "$sectors" ]]; then
+    mb=$(grep -oE 'Flash Size: *[0-9]+ *MB' "$d/flash-info.txt" | grep -oE '[0-9]+' | head -1)
+    [[ -n "$mb" ]] && { sectors=$(( mb * 2048 )); warn "Sector count derived from the size: $mb MB → $sectors sectors."; }
+  fi
+  if [[ -z "$sectors" ]]; then
+    warn "rkdeveloptool rfi did not return the memory size (output above)."
     sectors=$(ask "Could not read the sector count. Enter it manually (Flash Size in sectors)")
   fi
   [[ "$sectors" =~ ^[0-9]+$ ]] || { err "No sector count"; return 1; }
   say "Reading the whole eMMC: $sectors sectors (~$((sectors/2048)) MiB). Do not touch the cable."
-  run_watch "$d/smt156-full.img" $((sectors*512)) "eMMC" "$d/rkdeveloptool-rl.log" rkdeveloptool rl 0 "$sectors" "$d/smt156-full.img" \
+  run_watch "$d/smt156-full.img" $((sectors*512)) "eMMC" "$d/rkdeveloptool-rl.log" rk rl 0 "$sectors" "$d/smt156-full.img" \
     || { echo >&2; err "Read error (log: $d/rkdeveloptool-rl.log)"; return 1; }
   echo >&2
+  [[ -n "$RK_SUDO" ]] && sudo chown "$(id -un):" "$d/smt156-full.img" "$d/rkdeveloptool-rl.log" 2>/dev/null
   local got; got=$(stat -c %s "$d/smt156-full.img")
   [[ "$got" -eq $((sectors*512)) ]] && ok "Full image: $got bytes" || err "Size $got ≠ $((sectors*512))"
   mark_backup "$d" loader
-  rkdeveloptool rd >/dev/null 2>&1; ok "Panel is rebooting into Android"
+  rk rd >/dev/null 2>&1; ok "Panel is rebooting into Android"
 }
 
 split_image() { # split the full image into partitions using GPT
@@ -484,12 +568,22 @@ menu_backup() {
   echo "  2) USB in Loader mode (no root) — whole eMMC, fully consistent copy"
   echo "  3) Light backup only (no root): properties, APKs, settings"
   echo "  4) How methods 1 and 2 differ"
+  echo "  5) Panel stuck on the logo / PC does not see it in Loader — USB check and hints"
   echo "  0) Back"
   case "$(ask "Choice" 1)" in
     1) connect_panel || return; mkdir -p "$d"; backup_light "$d"; backup_adb_full "$d"; split_image "$d"; finish_backup "$d" ;;
-    2) connect_panel usb || return; mkdir -p "$d"; backup_light "$d"; backup_loader "$d"; split_image "$d"; finish_backup "$d" ;;
+    2) rk_check || return
+       if [[ -n "$(rk_mode)" ]]; then
+         ok "Panel is already in $(rk_mode) mode — skipping the light ADB backup"; mkdir -p "$d"
+       else
+         connect_panel || { rk_help; return; }
+         mkdir -p "$d"; backup_light "$d"
+         echo "For Loader mode the panel must be connected to the PC with a USB-C cable (the panel's USB-C port)."
+       fi
+       backup_loader "$d" && split_image "$d"; finish_backup "$d" ;;
     3) connect_panel || return; mkdir -p "$d"; backup_light "$d"; finish_backup "$d" ;;
     4) backup_compare; pause; menu_backup ;;
+    5) rk_check && rk_help; pause; menu_backup ;;
     *) return ;;
   esac
 }
@@ -581,9 +675,9 @@ restore_partitions() {
   confirm_word "Writing partitions ${list[*]} to the panel. Bootloader and partition table are not touched." || return
   to_loader || return
   for n in "${list[@]}"; do
-    printf '  %-10s ' "$n"; rkdeveloptool wlx "$n" "$parts/$n.img" >/dev/null 2>&1 && echo "${G}ok${N}" || echo "${R}ERROR${N}"
+    printf '  %-10s ' "$n"; rk wlx "$n" "$parts/$n.img" >/dev/null 2>&1 && echo "${G}ok${N}" || echo "${R}ERROR${N}"
   done
-  rkdeveloptool rd >/dev/null 2>&1; ok "Rebooting. If it hangs on the logo — recovery → Wipe data."
+  rk rd >/dev/null 2>&1; ok "Rebooting. If it hangs on the logo — recovery → Wipe data."
 }
 
 restore_full_image() {
@@ -595,8 +689,8 @@ restore_full_image() {
   [[ "$(backup_method "$b")" == adb-live ]] && warn "The image was taken over the network on a running panel: the system part is exact, userdata is a live snapshot (a data reset may be needed after writing)."
   confirm_word "Overwrite ALL panel memory with $(basename "$b")/smt156-full.img?" || return
   to_loader || return
-  rkdeveloptool wl 0 "$img" && ok "Written" || err "Write error"
-  rkdeveloptool rd >/dev/null 2>&1
+  rk wl 0 "$img" && ok "Written" || err "Write error"
+  rk rd >/dev/null 2>&1
 }
 
 factory_reset() {
@@ -713,10 +807,10 @@ fw_flash_parts() {
   to_loader || return
   for n in "${list[@]}"; do
     printf '  %-12s ' "$n"
-    if rkdeveloptool wlx "$n" "$img/$n.img" >/dev/null 2>&1; then echo "${G}ok${N}"
+    if rk wlx "$n" "$img/$n.img" >/dev/null 2>&1; then echo "${G}ok${N}"
     else echo "${Y}skipped (no such partition on the panel?)${N}"; fi
   done
-  rkdeveloptool rd >/dev/null 2>&1
+  rk rd >/dev/null 2>&1
   ok "Done. The first boot takes up to 10 minutes. Stuck on the logo > 10 min → recovery → Wipe data."
 }
 

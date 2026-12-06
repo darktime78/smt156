@@ -300,6 +300,19 @@ Every backup gets a `backup-method.txt` file (`adb-live`, `loader` or `light`). 
 
 Work folder `~/smt156` (variable `SMT156_DIR`): `backup-<date>/`, `diag-<date>/`, `fw-<name>/`, `smt156.conf` (panel IP, HA address).
 
+### 5.3. Panel stuck on the logo, Loader-mode backup cannot read
+
+After `reboot loader` the boot logo stays on the screen — that is what Loader mode looks like, the panel is not broken. To return to Android: `sudo rkdeveloptool rd` or power it off and on.
+
+| Symptom | Cause | What to do |
+| --- | --- | --- |
+| `lsusb \| grep 2207` is empty | the PC does not see the panel on USB | USB-C data cable into the panel's USB-C port, directly into the PC, no hub |
+| `2207:350a` present, `rkdeveloptool rfi` → `Creating Comm Object failed` | no permissions on the USB device | the script offers a udev rule `/etc/udev/rules.d/99-rk-rockusb.rules` or sudo; reconnect the cable after the rule |
+| the panel is already on the logo but menu 1 → 2 waits for ADB | older script versions looked for ADB first | since 1.6 the script detects that the panel is already in Loader and reads the memory right away |
+| Android booted after `reboot loader` | the firmware does not support entering Loader | Recovery/Update button while applying power, or an ADB backup (menu 1 → 1) |
+
+USB check with hints: menu 1 → 5.
+
 ### 5.2. Translating the script
 
 `smt156.ru.sh` is the source. `tools/i18n.py build` replaces every line containing Cyrillic with its English counterpart from `i18n/smt156.en.tsv` (`russian<TAB>english`, leading spaces stripped) and writes `smt156.sh`; code lines stay byte-for-byte identical. After changing the Russian script:

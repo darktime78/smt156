@@ -49,9 +49,9 @@ none) warn "Root недоступен: полный бэкап по сети н�
 # выполнить команду под root и вернуть текст	# run a command as root and return text
 # выполнить команду под root и отдать сырые байты (для dd)	# run a command as root and return raw bytes (for dd)
 err "Установлен rkdeveloptool с длинными командами (pine64). Нужен rkdeveloptool-git (AUR)."; return 1	err "rkdeveloptool with long commands (pine64) is installed. rkdeveloptool-git (AUR) is required."; return 1
-rkdeveloptool ld 2>/dev/null | grep -q "Mode=Maskrom" && warn "Устройство в режиме MaskROM (не Loader)!"	rkdeveloptool ld 2>/dev/null | grep -q "Mode=Maskrom" && warn "Device is in MaskROM mode (not Loader)!"
+rk ld 2>/dev/null | grep -q "Mode=Maskrom" && warn "Устройство в режиме MaskROM (не Loader)!"	rk ld 2>/dev/null | grep -q "Mode=Maskrom" && warn "Device is in MaskROM mode (not Loader)!"
 err "Панель не перешла в режим Loader за 60 с."; return 1	err "Panel did not enter Loader mode within 60 s."; return 1
-if rkdeveloptool ld 2>/dev/null | grep -q "Mode="; then ok "Панель уже в режиме Loader/MaskROM"; return 0; fi	if rkdeveloptool ld 2>/dev/null | grep -q "Mode="; then ok "Panel is already in Loader/MaskROM mode"; return 0; fi
+if rk ld 2>/dev/null | grep -q "Mode="; then ok "Панель уже в режиме Loader/MaskROM"; return 0; fi	if rk ld 2>/dev/null | grep -q "Mode="; then ok "Panel is already in Loader/MaskROM mode"; return 0; fi
 say "Перевожу панель в режим Loader (USB-кабель должен быть подключён к ПК)"	say "Switching the panel to Loader mode (USB cable must be connected to the PC)"
 byname() { # ls -l /dev/block/by-name (с root, если без него не читается)	byname() { # ls -l /dev/block/by-name (as root if unreadable without it)
 printf '%s\n' "$o" | grep -vE ' mmcblk[0-9]+(boot[0-9]+|rpmb)? -> '   # без ссылок на весь диск	printf '%s\n' "$o" | grep -vE ' mmcblk[0-9]+(boot[0-9]+|rpmb)? -> '   # skip whole-disk links
@@ -118,9 +118,9 @@ backup_loader() { # USB, режим Loader, root не нужен	backup_loader()
 sectors=$(ask "Не удалось прочитать число секторов. Введите вручную (Flash Size в секторах)")	sectors=$(ask "Could not read the sector count. Enter it manually (Flash Size in sectors)")
 [[ "$sectors" =~ ^[0-9]+$ ]] || { err "Нет числа секторов"; return 1; }	[[ "$sectors" =~ ^[0-9]+$ ]] || { err "No sector count"; return 1; }
 say "Читаю весь eMMC: $sectors секторов (~$((sectors/2048)) МиБ). Не трогайте кабель."	say "Reading the whole eMMC: $sectors sectors (~$((sectors/2048)) MiB). Do not touch the cable."
-rkdeveloptool rl 0 "$sectors" "$d/smt156-full.img" || { err "Ошибка чтения"; return 1; }	rkdeveloptool rl 0 "$sectors" "$d/smt156-full.img" || { err "Read error"; return 1; }
+rk rl 0 "$sectors" "$d/smt156-full.img" || { err "Ошибка чтения"; return 1; }	rk rl 0 "$sectors" "$d/smt156-full.img" || { err "Read error"; return 1; }
 [[ "$got" -eq $((sectors*512)) ]] && ok "Полный образ: $got байт" || err "Размер $got ≠ $((sectors*512))"	[[ "$got" -eq $((sectors*512)) ]] && ok "Full image: $got bytes" || err "Size $got ≠ $((sectors*512))"
-rkdeveloptool rd >/dev/null 2>&1; ok "Панель перезагружается в Android"	rkdeveloptool rd >/dev/null 2>&1; ok "Panel is rebooting into Android"
+rk rd >/dev/null 2>&1; ok "Панель перезагружается в Android"	rk rd >/dev/null 2>&1; ok "Panel is rebooting into Android"
 split_image() { # разрезать полный образ на разделы по GPT	split_image() { # split the full image into partitions using GPT
 sgdisk -p "$img" > "$d/gpt.txt" 2>&1 && ok "Таблица GPT читается" || { err "GPT не читается — образ неполный?"; return 1; }	sgdisk -p "$img" > "$d/gpt.txt" 2>&1 && ok "GPT table is readable" || { err "GPT unreadable — incomplete image?"; return 1; }
 yes_no "Разрезать полный образ на отдельные разделы (нужен sudo, ещё столько же места)?" || return 0	yes_no "Split the full image into separate partitions (needs sudo and as much free space again)?" || return 0
@@ -160,14 +160,14 @@ warn "metadata и userdata в этом бэкапе сняты на работа
 warn "Возможна проверка файловой системы при загрузке и потеря последних изменений."	warn "A file system check at boot and loss of the latest changes are possible."
 yes_no "Всё равно восстановить данные из этого бэкапа?" || withdata=no	yes_no "Restore the data from this backup anyway?" || withdata=no
 confirm_word "Запись разделов ${list[*]} на панель. Загрузчик и таблица разделов не трогаются." || return	confirm_word "Writing partitions ${list[*]} to the panel. Bootloader and partition table are not touched." || return
-printf '  %-10s ' "$n"; rkdeveloptool wlx "$n" "$parts/$n.img" >/dev/null 2>&1 && echo "${G}ok${N}" || echo "${R}ОШИБКА${N}"	printf '  %-10s ' "$n"; rkdeveloptool wlx "$n" "$parts/$n.img" >/dev/null 2>&1 && echo "${G}ok${N}" || echo "${R}ERROR${N}"
-rkdeveloptool rd >/dev/null 2>&1; ok "Перезагрузка. Если зависнет на логотипе — recovery → Wipe data."	rkdeveloptool rd >/dev/null 2>&1; ok "Rebooting. If it hangs on the logo — recovery → Wipe data."
+printf '  %-10s ' "$n"; rk wlx "$n" "$parts/$n.img" >/dev/null 2>&1 && echo "${G}ok${N}" || echo "${R}ОШИБКА${N}"	printf '  %-10s ' "$n"; rk wlx "$n" "$parts/$n.img" >/dev/null 2>&1 && echo "${G}ok${N}" || echo "${R}ERROR${N}"
+rk rd >/dev/null 2>&1; ok "Перезагрузка. Если зависнет на логотипе — recovery → Wipe data."	rk rd >/dev/null 2>&1; ok "Rebooting. If it hangs on the logo — recovery → Wipe data."
 [[ -f "$img" ]] || { err "В бэкапе нет smt156-full.img"; return 1; }	[[ -f "$img" ]] || { err "The backup has no smt156-full.img"; return 1; }
 warn "Крайний случай: запись всего eMMC с сектора 0 в режиме Loader."	warn "Last resort: writing the whole eMMC from sector 0 in Loader mode."
 warn "Используйте, только если таблица разделов изменилась и восстановление по разделам невозможно."	warn "Use only if the partition table changed and per-partition restore is impossible."
 [[ "$(backup_method "$b")" == adb-live ]] && warn "Образ снят по сети на работающей панели: системная часть точная, userdata — снимок «на ходу» (после записи может понадобиться сброс данных)."	[[ "$(backup_method "$b")" == adb-live ]] && warn "The image was taken over the network on a running panel: the system part is exact, userdata is a live snapshot (a data reset may be needed after writing)."
 confirm_word "Перезаписать ВСЮ память панели образом $(basename "$b")/smt156-full.img?" || return	confirm_word "Overwrite ALL panel memory with $(basename "$b")/smt156-full.img?" || return
-rkdeveloptool wl 0 "$img" && ok "Записано" || err "Ошибка записи"	rkdeveloptool wl 0 "$img" && ok "Written" || err "Write error"
+rk wl 0 "$img" && ok "Записано" || err "Ошибка записи"	rk wl 0 "$img" && ok "Written" || err "Write error"
 warn "Сброс Android стирает userdata: приложения, Wi-Fi, настройки."	warn "An Android reset wipes userdata: apps, Wi-Fi, settings."
 yes_no "Перезагрузить панель в recovery для сброса?" || return	yes_no "Reboot the panel into recovery for a reset?" || return
 echo "В меню recovery: кнопками/касанием выберите «Wipe data/factory reset» → Yes → «Reboot system now»."	echo "In the recovery menu: use the buttons/touch to choose «Wipe data/factory reset» → Yes → «Reboot system now»."
@@ -586,3 +586,50 @@ echo "  Поставьте его на Python 3.13: pipx reinstall --python pyth
 grep -qiE 'timeout|timed out|connection refused|no route' "$1" && warn "Нет связи с модулем: проверьте мост (меню 6 → 1) и что ZHA отключена."	grep -qiE 'timeout|timed out|connection refused|no route' "$1" && warn "No link to the module: check the bridge (menu 6 → 1) and that ZHA is disabled."
 else warn "bellows info: см. bellows-info.txt"; bellows_failed "$d/bellows-info.txt"; fi	else warn "bellows info: see bellows-info.txt"; bellows_failed "$d/bellows-info.txt"; fi
 || { warn "Бэкап сети не получился (возможно, сеть на модуле не создана) — см. bellows-backup.err"; bellows_failed "$d/bellows-backup.err"; }	|| { warn "Network backup failed (maybe no network is formed on the module) — see bellows-backup.err"; bellows_failed "$d/bellows-backup.err"; }
+RK_SUDO=""          # "sudo", если нет прав на USB-устройство Rockchip	RK_SUDO=""          # "sudo" if there are no permissions on the Rockchip USB device
+rk_usb() { # строка lsusb устройства Rockchip (VID 2207) или пусто	rk_usb() { # lsusb line of the Rockchip device (VID 2207) or empty
+rk_usb_node() { # /dev/bus/usb/BBB/DDD устройства Rockchip	rk_usb_node() { # /dev/bus/usb/BBB/DDD of the Rockchip device
+rk_udev_rule() { # правило udev: доступ к устройствам Rockchip без sudo	rk_udev_rule() { # udev rule: access to Rockchip devices without sudo
+printf '%s\n' '# Rockchip Loader/MaskROM (rkdeveloptool) — добавлено smt156.sh' \	printf '%s\n' '# Rockchip Loader/MaskROM (rkdeveloptool) — added by smt156.sh' \
+ok "Правило udev: $f"	ok "udev rule: $f"
+rk_access() { # проверить права на USB-устройство; при необходимости — udev или sudo	rk_access() { # check permissions on the USB device; udev or sudo if needed
+warn "Нет прав на USB-устройство Rockchip${n:+ ($n)}: без них rkdeveloptool видит панель, но не может читать память."	warn "No permissions on the Rockchip USB device${n:+ ($n)}: without them rkdeveloptool sees the panel but cannot read the memory."
+echo "  1) Установить правило udev (рекомендуется, один раз; нужен sudo)"	echo "  1) Install a udev rule (recommended, once; needs sudo)"
+echo "  2) Запускать rkdeveloptool через sudo в этом сеансе"	echo "  2) Run rkdeveloptool through sudo in this session"
+if [[ "$(ask "Выбор" 1)" == 1 ]] && rk_udev_rule; then	if [[ "$(ask "Choice" 1)" == 1 ]] && rk_udev_rule; then
+if [[ -n "$n" && -w "$n" ]] && ! rk_noaccess; then ok "Доступ к панели есть"; return 0; fi	if [[ -n "$n" && -w "$n" ]] && ! rk_noaccess; then ok "Access to the panel is OK"; return 0; fi
+warn "Правило установлено, но к уже подключённому устройству не применилось — работаю через sudo."	warn "The rule is installed but did not apply to the already connected device — using sudo."
+echo "  (в следующий раз переподключите USB-кабель — sudo не понадобится)"	echo "  (next time reconnect the USB cable — sudo will not be needed)"
+rk_noaccess && { err "Даже с sudo rkdeveloptool не открывает устройство."; return 1; }	rk_noaccess && { err "Even with sudo rkdeveloptool cannot open the device."; return 1; }
+rk_help() { # почему ПК не видит панель в Loader и что делать	rk_help() { # why the PC does not see the panel in Loader and what to do
+say "Проверка USB"	say "USB check"
+if [[ -n "$l" ]]; then ok "ПК видит устройство Rockchip: $l"	if [[ -n "$l" ]]; then ok "The PC sees a Rockchip device: $l"
+elif have lsusb; then warn "ПК не видит устройство Rockchip (VID 2207) на USB."	elif have lsusb; then warn "The PC does not see a Rockchip device (VID 2207) on USB."
+else warn "Нет lsusb (sudo pacman -S usbutils) — проверка USB пропущена."; fi	else warn "No lsusb (sudo pacman -S usbutils) — USB check skipped."; fi
+adb devices 2>/dev/null | grep -qw device && echo "  ADB видит устройство: панель, похоже, загрузила Android, а не Loader."	adb devices 2>/dev/null | grep -qw device && echo "  ADB sees a device: the panel seems to have booted Android, not Loader."
+${B}Что означает экран:${N} в режиме Loader на панели остаётся логотип загрузки — это нормально.	${B}What the screen means:${N} in Loader mode the boot logo stays on the panel — this is normal.
+Чёрный экран при подключённом USB — скорее всего MaskROM.	A black screen with USB connected is most likely MaskROM.
+${B}Если ПК не видит панель:${N}	${B}If the PC does not see the panel:${N}
+• кабель USB-C с передачей данных, напрямую в порт ПК (без хаба), в порт USB-C панели	• a USB-C data cable, directly into a PC port (no hub), into the panel's USB-C port
+(порты USB-A на панели — только хост, через них Loader не работает);	(USB-A ports on the panel are host-only, Loader does not work through them);
+• после подключения кабеля подождите 5 с и проверьте: lsusb | grep 2207  (2207:350a — RK3566);	• after plugging the cable wait 5 s and check: lsusb | grep 2207  (2207:350a — RK3566);
+• если команда «reboot loader» не сработала: выключите питание (PoE/12 В), зажмите кнопку	• if «reboot loader» did not work: power off (PoE/12 V), hold the Recovery/Update
+Recovery/Update (если на панели есть скрытая кнопка), подайте питание, держите 5 с.	button (if the panel has a hidden one), apply power, hold for 5 s.
+${B}Вернуть панель в Android:${N} sudo rkdeveloptool rd  или выключить и включить питание.	${B}Return the panel to Android:${N} sudo rkdeveloptool rd  or power it off and on.
+${B}Если Loader так и не удаётся:${N} меню 1 → 1 (по сети/USB через ADB с root) тоже снимает весь eMMC	${B}If Loader still does not work:${N} menu 1 → 1 (network/USB via ADB with root) also reads the whole eMMC
+и годится для отката прошивки; отличаются только данные userdata (см. меню 1 → 4).	and is fine for a firmware rollback; only the userdata data differs (see menu 1 → 4).
+warn "Панель загрузила Android вместо Loader — прошивка не поддерживает «reboot loader»."; break	warn "The panel booted Android instead of Loader — the firmware does not support «reboot loader»."; break
+(( i % 15 == 0 )) && echo "  …жду устройство Rockchip на USB ($i с)"	(( i % 15 == 0 )) && echo "  …waiting for a Rockchip device on USB ($i s)"
+err "ПК не видит панель в режиме Loader."	err "The PC does not see the panel in Loader mode."
+yes_no "Проверить ещё раз (после исправления кабеля/кнопки)?" || return 1	yes_no "Check again (after fixing the cable/button)?" || return 1
+if rk ld 2>/dev/null | grep -q "Mode="; then ok "Панель уже в режиме Loader/MaskROM"	if rk ld 2>/dev/null | grep -q "Mode="; then ok "Panel is already in Loader/MaskROM mode"
+warn "Панель в режиме MaskROM: сначала нужно загрузить в ОЗУ загрузчик MiniLoaderAll.bin (из файла прошивки RK3566)."	warn "The panel is in MaskROM mode: first the MiniLoaderAll.bin loader (from the RK3566 firmware file) must be loaded into RAM."
+ml=$(ask "Путь к MiniLoaderAll.bin" "$ml"); ml="${ml/#\~/$HOME}"	ml=$(ask "Path to MiniLoaderAll.bin" "$ml"); ml="${ml/#\~/$HOME}"
+[[ -f "$ml" ]] || { err "Файл не найден. Распакуйте прошивку (меню 3 → 1) или возьмите загрузчик RK3566 из rkbin."; return 1; }	[[ -f "$ml" ]] || { err "File not found. Unpack the firmware (menu 3 → 1) or take the RK3566 loader from rkbin."; return 1; }
+rk db "$ml" || { err "Загрузчик не принят"; return 1; }	rk db "$ml" || { err "Loader not accepted"; return 1; }
+sleep 2; ok "Режим: $(rk_mode)"	sleep 2; ok "Mode: $(rk_mode)"
+[[ -n "$mb" ]] && { sectors=$(( mb * 2048 )); warn "Число секторов взято из размера: $mb МБ → $sectors секторов."; }	[[ -n "$mb" ]] && { sectors=$(( mb * 2048 )); warn "Sector count derived from the size: $mb MB → $sectors sectors."; }
+warn "rkdeveloptool rfi не вернул размер памяти (вывод выше)."	warn "rkdeveloptool rfi did not return the memory size (output above)."
+echo "  5) Панель на логотипе / ПК не видит её в Loader — проверка USB и подсказки"	echo "  5) Panel stuck on the logo / PC does not see it in Loader — USB check and hints"
+ok "Панель уже в режиме $(rk_mode) — лёгкий бэкап через ADB пропускаю"; mkdir -p "$d"	ok "Panel is already in $(rk_mode) mode — skipping the light ADB backup"; mkdir -p "$d"
+echo "Для режима Loader панель должна быть подключена к ПК кабелем USB-C (порт панели USB-C)."	echo "For Loader mode the panel must be connected to the PC with a USB-C cable (the panel's USB-C port)."
