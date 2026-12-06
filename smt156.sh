@@ -18,7 +18,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="2.2"
+VERSION="2.3"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -201,9 +201,12 @@ rk_check() {
     err "rkdeveloptool with long commands (pine64) is installed. rkdeveloptool-git (AUR) is required."; return 1
   fi
 }
-rk_usb() { # lsusb line of the Rockchip device (VID 2207) or empty
-  have lsusb && lsusb -d 2207: 2>/dev/null | head -1
+rk_usb() { # lsusb line of a Rockchip device in Loader/MaskROM mode (rockusb) or empty
+  # rockusb PIDs end with a letter: 350a (RK3566/RK3568), 350b (RK3588), 330c (RK3399)…
+  # Android on the same panel shows up as 2207:0006/0010/0017 (ADB/MTP) — that is NOT Loader.
+  have lsusb && lsusb -d 2207: 2>/dev/null | grep -iE 'ID 2207:[23][0-9a-f]{2}[a-f]([^0-9a-f]|$)' | head -1
 }
+rk_usb_any() { have lsusb && lsusb -d 2207: 2>/dev/null | head -1; } # any Rockchip device, Android included
 rk_usb_node() { # /dev/bus/usb/BBB/DDD of the Rockchip device
   local l; l=$(rk_usb)
   [[ "$l" =~ Bus\ ([0-9]+)\ Device\ ([0-9]+) ]] && echo "/dev/bus/usb/${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
@@ -239,7 +242,7 @@ rk_access() { # make sure rkdeveloptool sees the panel and can read; udev or sud
   sudo -v || return 1
   if [[ -z "$(rk_mode)" ]]; then
     err "Even with sudo rkdeveloptool does not see the device: $(rk ld 2>&1 | head -1)"
-    echo "  Version: $(rkdeveloptool -v 2>&1 | head -1). Reconnect the cable to another PC port (USB 2.0, no hub)"
+    echo "  rkdeveloptool: $(rkdeveloptool -v 2>&1 | head -1 | grep . || echo 'version unknown'). Reconnect the cable to another PC port (USB 2.0, no hub)"
     echo "  and update rkdeveloptool: yay -S rkdeveloptool-git --rebuild"
     return 1
   fi
@@ -257,6 +260,7 @@ rk_help() { # why the PC does not see the panel in Loader and what to do
   local l; l=$(rk_usb)
   if [[ -n "$l" ]]; then ok "The PC sees a Rockchip device: $l"
     echo "  rkdeveloptool ld: $(rk ld 2>&1 | head -1)"
+  elif [[ -n "$(rk_usb_any)" ]]; then warn "The panel is on USB, but in Android mode, not Loader: $(rk_usb_any)"
   elif have lsusb; then warn "The PC does not see a Rockchip device (VID 2207) on USB."
   else warn "No lsusb (sudo pacman -S usbutils) — USB check skipped."; fi
   adb devices 2>/dev/null | grep -qw device && echo "  ADB sees a device: the panel seems to have booted Android, not Loader."
@@ -925,9 +929,11 @@ fw_flash_full() {
     echo "upgrade_tool (Rockchip's closed-source program) not found. Options:"
     echo "  1) Flash the whole firmware via rkdeveloptool — same as «upgrade_tool uf»: loader, partition table, all images"
     echo "  2) Give the path to upgrade_tool (file or Linux_Upgrade_Tool folder)"
+    echo "  3) Download upgrade_tool (a copy from GitHub vicharak-in/Linux_Upgrade_Tool, not from Rockchip)"
     echo "  0) Back"
     case "$(ask "Choice" 1)" in
       1) fw_flash_full_rk; return ;;
+      3) ut_download || return 1; ut="$WORKDIR/tools/upgrade_tool" ;;
       2) ut=$(ask "Path to upgrade_tool"); ut="${ut/#\~/$HOME}"; [[ -d "$ut" ]] && ut="$ut/upgrade_tool" ;;
       *) return ;;
     esac
@@ -938,6 +944,22 @@ fw_flash_full() {
   confirm_word "Flash the whole $(basename "$FW_FILE")?" || return
   to_loader || return
   sudo "$ut" uf "$FW_FILE" && ok "Flashing finished" || err "upgrade_tool returned an error"
+}
+
+ut_download() { # upgrade_tool from a third-party GitHub mirror
+  local dst="$WORKDIR/tools/upgrade_tool" url="https://raw.githubusercontent.com/vicharak-in/Linux_Upgrade_Tool/HEAD/upgrade_tool"
+  warn "upgrade_tool is Rockchip's closed-source program. This is a copy from the vicharak-in/Linux_Upgrade_Tool repository"
+  warn "(board maker Vicharak), not from Rockchip: authenticity cannot be verified, and it runs through sudo."
+  yes_no "Download it to $dst?" || return 1
+  need curl "sudo pacman -S curl" || return 1
+  mkdir -p "$WORKDIR/tools"
+  curl -fL --retry 2 "$url" -o "$dst.part" || { rm -f "$dst.part"; err "Download failed: $url"; return 1; }
+  [[ "$(head -c 4 "$dst.part" | od -An -tx1 | tr -d ' ')" == 7f454c46 ]] || { rm -f "$dst.part"; err "The downloaded file is not a Linux program (ELF)."; return 1; }
+  mv -f "$dst.part" "$dst"; chmod +x "$dst"
+  ok "upgrade_tool: $dst"
+  echo "  SHA-256: $(sha256sum "$dst" | cut -d' ' -f1)"
+  have ldd && ldd "$dst" 2>/dev/null | grep -q 'not found' && warn "Missing libraries: $(ldd "$dst" | grep 'not found' | awk '{print $1}' | tr '\n' ' ')(sudo pacman -S libusb)"
+  echo "  $("$dst" -v 2>&1 | grep -m1 -iE 'version|ver' || echo 'the program did not report its version')"
 }
 
 fw_flash_full_rk() { # full flash without upgrade_tool: ul (loader) → gpt (table) → wlx of all images

@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 2.3 — 2026-12-06
+- EN: Fix: the panel running Android (USB ID 2207:0017, "rk3566_t") was taken for Loader mode, so flashing did not switch it to Loader. Only rockusb IDs (2207:3xxa…f, e.g. 350a) now count as Loader/MaskROM. Menu 3 → 3 can download upgrade_tool from the third-party GitHub mirror vicharak-in/Linux_Upgrade_Tool (with a warning, ELF check, SHA-256 and missing-library check).
+- RU: Исправлено: панель в Android (USB ID 2207:0017, «rk3566_t») принималась за режим Loader, и перед прошивкой скрипт не переводил её в Loader. Теперь Loader/MaskROM — только ID rockusb (2207:3xxa…f, например 350a). Меню 3 → 3 может скачать upgrade_tool из стороннего зеркала GitHub vicharak-in/Linux_Upgrade_Tool (с предупреждением, проверкой ELF, SHA-256 и недостающих библиотек).
+
 ## 2.2 — 2026-12-06
 - EN: Menu 3 → 3 (full flash) works without upgrade_tool: the same steps through rkdeveloptool — `ul` MiniLoaderAll.bin, `gpt` parameter.txt, `wlx` every partition image (names from parameter.txt, files from package-file); stops before writing images if the loader or GPT fails, does not reboot if an image fails. upgrade_tool path may be a folder; a lost exec bit is fixed.
 - RU: Меню 3 → 3 (полная прошивка) работает без upgrade_tool: те же шаги через rkdeveloptool — `ul` MiniLoaderAll.bin, `gpt` parameter.txt, `wlx` всех образов разделов (имена из parameter.txt, файлы из package-file); при ошибке загрузчика или GPT образы не пишутся, при ошибке образа панель не перезагружается. Путь к upgrade_tool можно указать папкой; потерянный бит запуска восстанавливается.

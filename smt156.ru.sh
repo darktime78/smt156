@@ -18,7 +18,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="2.2"
+VERSION="2.3"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- язык интерфейса: --lang ru|en, SMT156_LANG или локаль системы ($LANG)
 THIS_LANG=ru
@@ -201,9 +201,12 @@ rk_check() {
     err "Установлен rkdeveloptool с длинными командами (pine64). Нужен rkdeveloptool-git (AUR)."; return 1
   fi
 }
-rk_usb() { # строка lsusb устройства Rockchip (VID 2207) или пусто
-  have lsusb && lsusb -d 2207: 2>/dev/null | head -1
+rk_usb() { # строка lsusb устройства Rockchip в режиме Loader/MaskROM (rockusb) или пусто
+  # PID rockusb оканчиваются буквой: 350a (RK3566/RK3568), 350b (RK3588), 330c (RK3399)…
+  # Android на той же панели виден как 2207:0006/0010/0017 (ADB/MTP) — это НЕ Loader.
+  have lsusb && lsusb -d 2207: 2>/dev/null | grep -iE 'ID 2207:[23][0-9a-f]{2}[a-f]([^0-9a-f]|$)' | head -1
 }
+rk_usb_any() { have lsusb && lsusb -d 2207: 2>/dev/null | head -1; } # любое устройство Rockchip, в т. ч. Android
 rk_usb_node() { # /dev/bus/usb/BBB/DDD устройства Rockchip
   local l; l=$(rk_usb)
   [[ "$l" =~ Bus\ ([0-9]+)\ Device\ ([0-9]+) ]] && echo "/dev/bus/usb/${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
@@ -239,7 +242,7 @@ rk_access() { # убедиться, что rkdeveloptool видит панель
   sudo -v || return 1
   if [[ -z "$(rk_mode)" ]]; then
     err "Даже с sudo rkdeveloptool не видит устройство: $(rk ld 2>&1 | head -1)"
-    echo "  Версия: $(rkdeveloptool -v 2>&1 | head -1). Переподключите кабель в другой порт ПК (USB 2.0, без хаба)"
+    echo "  rkdeveloptool: $(rkdeveloptool -v 2>&1 | head -1 | grep . || echo 'версия не определена'). Переподключите кабель в другой порт ПК (USB 2.0, без хаба)"
     echo "  и обновите rkdeveloptool: yay -S rkdeveloptool-git --rebuild"
     return 1
   fi
@@ -257,6 +260,7 @@ rk_help() { # почему ПК не видит панель в Loader и что
   local l; l=$(rk_usb)
   if [[ -n "$l" ]]; then ok "ПК видит устройство Rockchip: $l"
     echo "  rkdeveloptool ld: $(rk ld 2>&1 | head -1)"
+  elif [[ -n "$(rk_usb_any)" ]]; then warn "Панель на USB, но в режиме Android, а не Loader: $(rk_usb_any)"
   elif have lsusb; then warn "ПК не видит устройство Rockchip (VID 2207) на USB."
   else warn "Нет lsusb (sudo pacman -S usbutils) — проверка USB пропущена."; fi
   adb devices 2>/dev/null | grep -qw device && echo "  ADB видит устройство: панель, похоже, загрузила Android, а не Loader."
@@ -925,9 +929,11 @@ fw_flash_full() {
     echo "upgrade_tool (закрытая программа Rockchip) не найден. Варианты:"
     echo "  1) Прошить целиком через rkdeveloptool — то же, что «upgrade_tool uf»: загрузчик, таблица разделов, все образы"
     echo "  2) Указать путь к upgrade_tool (файл или папка Linux_Upgrade_Tool)"
+    echo "  3) Скачать upgrade_tool (копия из GitHub vicharak-in/Linux_Upgrade_Tool, не от Rockchip)"
     echo "  0) Назад"
     case "$(ask "Выбор" 1)" in
       1) fw_flash_full_rk; return ;;
+      3) ut_download || return 1; ut="$WORKDIR/tools/upgrade_tool" ;;
       2) ut=$(ask "Путь к upgrade_tool"); ut="${ut/#\~/$HOME}"; [[ -d "$ut" ]] && ut="$ut/upgrade_tool" ;;
       *) return ;;
     esac
@@ -938,6 +944,22 @@ fw_flash_full() {
   confirm_word "Прошить $(basename "$FW_FILE") целиком?" || return
   to_loader || return
   sudo "$ut" uf "$FW_FILE" && ok "Прошивка завершена" || err "upgrade_tool вернул ошибку"
+}
+
+ut_download() { # upgrade_tool из стороннего зеркала на GitHub
+  local dst="$WORKDIR/tools/upgrade_tool" url="https://raw.githubusercontent.com/vicharak-in/Linux_Upgrade_Tool/HEAD/upgrade_tool"
+  warn "upgrade_tool — закрытая программа Rockchip. Это копия из репозитория vicharak-in/Linux_Upgrade_Tool"
+  warn "(производитель плат Vicharak), не с сайта Rockchip: подлинность проверить нельзя, а запускается она через sudo."
+  yes_no "Скачать её в $dst?" || return 1
+  need curl "sudo pacman -S curl" || return 1
+  mkdir -p "$WORKDIR/tools"
+  curl -fL --retry 2 "$url" -o "$dst.part" || { rm -f "$dst.part"; err "Скачать не удалось: $url"; return 1; }
+  [[ "$(head -c 4 "$dst.part" | od -An -tx1 | tr -d ' ')" == 7f454c46 ]] || { rm -f "$dst.part"; err "Скачанный файл — не программа Linux (ELF)."; return 1; }
+  mv -f "$dst.part" "$dst"; chmod +x "$dst"
+  ok "upgrade_tool: $dst"
+  echo "  SHA-256: $(sha256sum "$dst" | cut -d' ' -f1)"
+  have ldd && ldd "$dst" 2>/dev/null | grep -q 'not found' && warn "Не хватает библиотек: $(ldd "$dst" | grep 'not found' | awk '{print $1}' | tr '\n' ' ')(sudo pacman -S libusb)"
+  echo "  $("$dst" -v 2>&1 | grep -m1 -iE 'version|ver' || echo 'версию программа не сообщила')"
 }
 
 fw_flash_full_rk() { # полная прошивка без upgrade_tool: ul (загрузчик) → gpt (таблица) → wlx всех образов
