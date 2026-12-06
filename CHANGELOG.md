@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 1.4 — 2026-12-06
+- EN: Backup download progress: bar, percent, downloaded/total, current speed, time left; final line with time and average speed. Works for network/USB ADB backups (whole eMMC, boot0/1, each partition) and for Loader mode (rkdeveloptool rl). Without a terminal (log) — one line every 30 s.
+- RU: Индикатор скачивания бэкапа: полоса, процент, скачано/всего, текущая скорость, оставшееся время; итоговая строка со временем и средней скоростью. Работает для бэкапа по сети/USB через ADB (весь eMMC, boot0/1, каждый раздел) и в режиме Loader (rkdeveloptool rl). Без терминала (лог) — строка раз в 30 с.
+
 ## 1.3 — 2026-12-06
 - EN: Zigbee menu 6 → 5 backs up module firmware info, stack configuration, CTUNE and the Zigbee network (bellows) into a module profile; 7 downloads darkxst builds and only compares them with the profile; 9 compares any `.gbl`. English version of the script and README; language switch `--lang` / `SMT156_LANG` / locale.
 - RU: Меню Zigbee 6 → 5 сохраняет данные прошивки модуля, конфигурацию стека, CTUNE и сеть Zigbee (bellows) в профиль модуля; 7 скачивает сборки darkxst и только сравнивает их с профилем; 9 сравнивает любой `.gbl`. Английская версия скрипта и README; выбор языка `--lang` / `SMT156_LANG` / локаль.

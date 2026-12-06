@@ -561,3 +561,19 @@ local c; read -r -p "Выбор: " c || { echo; exit 0; }   # Ctrl+D — вых�
 *) warn "Неизвестный пункт" ;;	*) warn "Unknown item" ;;
 local src="$SCRIPT_DIR/README.ru.md" out="$WORKDIR/README.md" dev="$WORKDIR/README-device.md"	local src="$SCRIPT_DIR/README.md" out="$WORKDIR/README.md" dev="$WORKDIR/README-device.md"
 THIS_LANG=ru	THIS_LANG=en
+# ------------------------------------------------------- индикатор скачивания	# ------------------------------------------------------- download progress indicator
+hbytes() { # hbytes <байты> → «12.34 ГиБ» / «512.0 МиБ»	hbytes() { # hbytes <bytes> → «12.34 GiB» / «512.0 MiB»
+if (( b >= 1073741824 )); then printf '%d.%02d ГиБ' $((b/1073741824)) $(( b%1073741824*100/1073741824 ))	if (( b >= 1073741824 )); then printf '%d.%02d GiB' $((b/1073741824)) $(( b%1073741824*100/1073741824 ))
+elif (( b >= 1048576 )); then printf '%d.%d МиБ' $((b/1048576)) $(( b%1048576*10/1048576 ))	elif (( b >= 1048576 )); then printf '%d.%d MiB' $((b/1048576)) $(( b%1048576*10/1048576 ))
+hrate() { printf '%s/с' "$(hbytes "${1:-0}")"; }	hrate() { printf '%s/s' "$(hbytes "${1:-0}")"; }
+progress_watch() { # progress_watch <файл> <всего байт> <подпись> <pid> — процент, скорость, остаток времени	progress_watch() { # progress_watch <file> <total bytes> <label> <pid> — percent, speed, time left
+(( rate == 0 )) && rate=$inst || rate=$(( (rate * 2 + inst) / 3 ))   # сглаживание	(( rate == 0 )) && rate=$inst || rate=$(( (rate * 2 + inst) / 3 ))   # smoothing
+printf '  %-14s %3d.%d%%  %s  за %s, в среднем %s' "$label" $((pct/10)) $((pct%10)) "$(hbytes "$cur")" "$(htime "$el")" "$(hrate "$avg")" >&2	printf '  %-14s %3d.%d%%  %s  in %s, average %s' "$label" $((pct/10)) $((pct%10)) "$(hbytes "$cur")" "$(htime "$el")" "$(hrate "$avg")" >&2
+else printf '  %-14s %s  за %s, в среднем %s' "$label" "$(hbytes "$cur")" "$(htime "$el")" "$(hrate "$avg")" >&2; fi	else printf '  %-14s %s  in %s, average %s' "$label" "$(hbytes "$cur")" "$(htime "$el")" "$(hrate "$avg")" >&2; fi
+printf '\r\033[K  %-14s [%s] %3d.%d%%  %s / %s  %s  осталось %s' "$label" "$bar" $((pct/10)) $((pct%10)) \	printf '\r\033[K  %-14s [%s] %3d.%d%%  %s / %s  %s  left %s' "$label" "$bar" $((pct/10)) $((pct%10)) \
+elif (( el - last_log >= 30 )); then   # не терминал (лог): строка раз в 30 с	elif (( el - last_log >= 30 )); then   # not a terminal (log): one line every 30 s
+fetch_to() { # fetch_to <файл> <всего байт> <подпись> <команда…> — stdout команды → файл, с индикатором	fetch_to() { # fetch_to <file> <total bytes> <label> <command…> — command stdout → file, with progress
+run_watch() { # run_watch <файл> <всего байт> <подпись> <лог> <команда…> — команда сама пишет файл	run_watch() { # run_watch <file> <total bytes> <label> <log> <command…> — the command writes the file itself
+|| { echo >&2; err "Ошибка чтения (лог: $d/rkdeveloptool-rl.log)"; return 1; }	|| { echo >&2; err "Read error (log: $d/rkdeveloptool-rl.log)"; return 1; }
+elif (( b >= 1024 )); then printf '%d КиБ' $((b/1024))	elif (( b >= 1024 )); then printf '%d KiB' $((b/1024))
+else printf '%d Б' "$b"; fi	else printf '%d B' "$b"; fi

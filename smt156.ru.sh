@@ -18,7 +18,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="1.3"
+VERSION="1.4"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- язык интерфейса: --lang ru|en, SMT156_LANG или локаль системы ($LANG)
 THIS_LANG=ru
@@ -298,6 +298,79 @@ backup_light() { # backup_light <dir>  — без root: свойства, пак
   echo "Не забудьте также бэкап настроек Panel Assistant (.hpb): http://${PANEL_IP:-IP}:8888/ → Install → Backup"
 }
 
+# ------------------------------------------------------- индикатор скачивания
+ms_now() { local t=${EPOCHREALTIME/[.,]/}; echo $(( t / 1000 )); }
+hbytes() { # hbytes <байты> → «12.34 ГиБ» / «512.0 МиБ»
+  local b=${1:-0}
+  if (( b >= 1073741824 )); then printf '%d.%02d ГиБ' $((b/1073741824)) $(( b%1073741824*100/1073741824 ))
+  elif (( b >= 1048576 )); then printf '%d.%d МиБ' $((b/1048576)) $(( b%1048576*10/1048576 ))
+  elif (( b >= 1024 )); then printf '%d КиБ' $((b/1024))
+  else printf '%d Б' "$b"; fi
+}
+hrate() { printf '%s/с' "$(hbytes "${1:-0}")"; }
+htime() { local s=${1:-0}; (( s < 0 )) && { printf -- '--:--'; return; }; (( s >= 3600 )) && printf '%d:%02d:%02d' $((s/3600)) $((s%3600/60)) $((s%60)) || printf '%d:%02d' $((s/60)) $((s%60)); }
+
+progress_watch() { # progress_watch <файл> <всего байт> <подпись> <pid> — процент, скорость, остаток времени
+  local f="$1" total="${2:-0}" label="$3" pid="$4"
+  local start now cur=0 prev=0 tprev rate=0 inst avg pct=0 eta=0 fill bar el last_log=0 tty=0 w=24
+  [[ -t 2 ]] && tty=1
+  start=$(ms_now); tprev=$start
+  while :; do
+    local alive=0; kill -0 "$pid" 2>/dev/null && alive=1
+    now=$(ms_now); cur=$(stat -c %s "$f" 2>/dev/null || echo 0)
+    if (( now > tprev )); then
+      inst=$(( (cur - prev) * 1000 / (now - tprev) ))
+      (( rate == 0 )) && rate=$inst || rate=$(( (rate * 2 + inst) / 3 ))   # сглаживание
+    fi
+    prev=$cur; tprev=$now; el=$(( (now - start) / 1000 ))
+    avg=$(( now > start ? cur * 1000 / (now - start) : 0 ))
+    if (( total > 0 )); then
+      pct=$(( cur * 1000 / total )); (( pct > 1000 )) && pct=1000
+      fill=$(( pct * w / 1000 )); printf -v bar '%*s' "$fill" ''; bar=${bar// /#}; printf -v bar '%-*s' "$w" "$bar"; bar=${bar// /.}
+      eta=$(( avg > 0 && cur < total ? (total - cur) / avg : (cur >= total ? 0 : -1) ))
+    fi
+    if (( ! alive )); then
+      (( tty )) && printf '\r\033[K' >&2
+      if (( total > 0 )); then
+        printf '  %-14s %3d.%d%%  %s  за %s, в среднем %s' "$label" $((pct/10)) $((pct%10)) "$(hbytes "$cur")" "$(htime "$el")" "$(hrate "$avg")" >&2
+      else printf '  %-14s %s  за %s, в среднем %s' "$label" "$(hbytes "$cur")" "$(htime "$el")" "$(hrate "$avg")" >&2; fi
+      return 0
+    fi
+    if (( tty )); then
+      if (( total > 0 )); then
+        printf '\r\033[K  %-14s [%s] %3d.%d%%  %s / %s  %s  осталось %s' "$label" "$bar" $((pct/10)) $((pct%10)) \
+          "$(hbytes "$cur")" "$(hbytes "$total")" "$(hrate "$rate")" "$(htime "$eta")" >&2
+      else printf '\r\033[K  %-14s %s  %s' "$label" "$(hbytes "$cur")" "$(hrate "$rate")" >&2; fi
+    elif (( el - last_log >= 30 )); then   # не терминал (лог): строка раз в 30 с
+      last_log=$el; printf '  %s: %d.%d%%, %s, %s\n' "$label" $((pct/10)) $((pct%10)) "$(hbytes "$cur")" "$(hrate "$rate")" >&2
+    fi
+    sleep 0.5
+  done
+}
+
+fetch_to() { # fetch_to <файл> <всего байт> <подпись> <команда…> — stdout команды → файл, с индикатором
+  local f="$1" total="$2" label="$3"; shift 3
+  : > "$f"
+  "$@" > "$f" &
+  local pid=$! rc
+  trap 'kill '"$pid"' 2>/dev/null' INT TERM
+  progress_watch "$f" "$total" "$label" "$pid"
+  wait "$pid"; rc=$?
+  trap - INT TERM
+  return $rc
+}
+
+run_watch() { # run_watch <файл> <всего байт> <подпись> <лог> <команда…> — команда сама пишет файл
+  local f="$1" total="$2" label="$3" log="$4"; shift 4
+  "$@" > "$log" 2>&1 &
+  local pid=$! rc
+  trap 'kill '"$pid"' 2>/dev/null' INT TERM
+  progress_watch "$f" "$total" "$label" "$pid"
+  wait "$pid"; rc=$?
+  trap - INT TERM
+  return $rc
+}
+
 backup_adb_full() { # по сети или USB, нужен root
   local d="$1"
   detect_root
@@ -326,16 +399,18 @@ backup_adb_full() { # по сети или USB, нужен root
   fi
   rsh sync >/dev/null 2>&1 && ok "Буферы записи сброшены на диск (sync)"
   mark_backup "$d" adb-live
-  local meter="cat"; have pv && meter="pv"
   mkdir -p "$d/parts"
   if [[ "$c" == 1 || "$c" == 3 ]]; then
     say "Читаю весь eMMC → smt156-full.img"
-    if [[ $meter == pv ]]; then rexec_out "dd if=$disk bs=4194304 2>/dev/null" | pv -s "$size" > "$d/smt156-full.img"
-    else rexec_out "dd if=$disk bs=4194304 2>/dev/null" > "$d/smt156-full.img"; fi
+    fetch_to "$d/smt156-full.img" "$size" "eMMC" rexec_out "dd if=$disk bs=4194304 2>/dev/null"; echo >&2
     local got; got=$(stat -c %s "$d/smt156-full.img")
     [[ "$got" -eq "$size" ]] && ok "Полный образ: $got байт" || err "Размер не совпал: $got из $size — повторите."
     rsh "ls -l /dev/block/${disk_name}boot0 /dev/block/${disk_name}boot1 2>/dev/null" | grep -q boot0 && {
-      for bp in boot0 boot1; do rexec_out "dd if=/dev/block/${disk_name}$bp bs=1048576 2>/dev/null" > "$d/emmc-$bp.img"; done
+      local bsz
+      for bp in boot0 boot1; do
+        bsz=$(num "$(rsh "blockdev --getsize64 /dev/block/${disk_name}$bp")")
+        fetch_to "$d/emmc-$bp.img" "$bsz" "emmc-$bp" rexec_out "dd if=/dev/block/${disk_name}$bp bs=1048576 2>/dev/null"; echo >&2
+      done
       ok "Аппаратные загрузочные области eMMC: emmc-boot0/1.img"; }
   fi
   if [[ "$c" == 2 || "$c" == 3 ]]; then
@@ -344,8 +419,7 @@ backup_adb_full() { # по сети или USB, нужен root
     while read -r name target; do
       [[ "$name" == userdata ]] && continue
       psize=$(num "$(rsh "blockdev --getsize64 $target")")
-      printf '  %-14s %8s МиБ ' "$name" "$(( psize/1024/1024 ))"
-      rexec_out "dd if=$target bs=4194304 2>/dev/null" > "$d/parts/$name.img"
+      fetch_to "$d/parts/$name.img" "$psize" "$name" rexec_out "dd if=$target bs=4194304 2>/dev/null"; printf '  ' >&2
       [[ "$(stat -c %s "$d/parts/$name.img")" -eq "$psize" ]] || printf '%s' "${Y}размер не совпал ${N}"
       if (( psize < 600*1024*1024 )); then
         rsum=$(rsh "sha256sum $target" | cut -d' ' -f1); lsum=$(sha256sum "$d/parts/$name.img" | cut -d' ' -f1)
@@ -367,7 +441,9 @@ backup_loader() { # USB, режим Loader, root не нужен
   fi
   [[ "$sectors" =~ ^[0-9]+$ ]] || { err "Нет числа секторов"; return 1; }
   say "Читаю весь eMMC: $sectors секторов (~$((sectors/2048)) МиБ). Не трогайте кабель."
-  rkdeveloptool rl 0 "$sectors" "$d/smt156-full.img" || { err "Ошибка чтения"; return 1; }
+  run_watch "$d/smt156-full.img" $((sectors*512)) "eMMC" "$d/rkdeveloptool-rl.log" rkdeveloptool rl 0 "$sectors" "$d/smt156-full.img" \
+    || { echo >&2; err "Ошибка чтения (лог: $d/rkdeveloptool-rl.log)"; return 1; }
+  echo >&2
   local got; got=$(stat -c %s "$d/smt156-full.img")
   [[ "$got" -eq $((sectors*512)) ]] && ok "Полный образ: $got байт" || err "Размер $got ≠ $((sectors*512))"
   mark_backup "$d" loader
