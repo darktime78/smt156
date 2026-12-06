@@ -25,7 +25,7 @@ err "Не найдено: $1. Установите: $2"; return 1	err "Not found
 say "Подключение по USB"	say "USB connection"
 echo "На панели: Настройки → О планшете → 7× «Номер сборки» → Для разработчиков → «Отладка по USB»."	echo "On the panel: Settings → About tablet → tap «Build number» 7× → Developer options → «USB debugging»."
 echo "Подключите кабель USB-C с передачей данных и подтвердите ключ на экране панели."	echo "Connect a USB-C data cable and accept the key prompt on the panel screen."
-err "Панель не появилась по USB за 90 с (проверьте кабель, режим USB «Device», отладку)."; return 1	err "Panel did not appear on USB within 90 s (check the cable, USB mode «Device», debugging)."; return 1
+err "Панель не появилась по USB за $wait с (проверьте кабель, режим USB «Device», отладку)."; return 1	err "Panel did not appear on USB within $wait s (check the cable, USB mode «Device», debugging)."; return 1
 [[ -n "$SERIAL" ]] || { err "Устройство не авторизовано — подтвердите отладку на экране панели."; return 1; }	[[ -n "$SERIAL" ]] || { err "Device not authorized — accept debugging on the panel screen."; return 1; }
 if yes_no "Включить ADB по сети ($ip:$ADB_PORT), чтобы дальше работать без кабеля?"; then	if yes_no "Enable ADB over network ($ip:$ADB_PORT) to work without the cable from now on?"; then
 local ip; ip=$(ask "IP-адрес панели" "$PANEL_IP")	local ip; ip=$(ask "Panel IP address" "$PANEL_IP")
@@ -649,3 +649,9 @@ ok "Панель уже в режиме Loader/MaskROM — лёгкий бэка
 [[ "$LINK" == net ]] && echo "  Панель подключена по сети: для Loader нужен ещё и USB-кабель от панели к ПК."	[[ "$LINK" == net ]] && echo "  The panel is connected over the network: Loader also needs a USB cable from the panel to the PC."
 # по сети adb reboot иногда не возвращается — ограничиваем время, команда уже отправлена	# over the network adb reboot sometimes never returns — limit the time, the command is already sent
 echo "  Команда перезагрузки в Loader отправлена, жду устройство Rockchip на USB…"	echo "  Reboot-to-Loader command sent, waiting for a Rockchip device on USB…"
+if rk_present; then   # панель в Loader/MaskROM: ADB там не работает, инструкция про отладку не нужна	if rk_present; then   # panel in Loader/MaskROM: ADB does not work there, no need for the debugging instructions
+warn "Панель сейчас в режиме Loader/MaskROM (${B}$(rk_usb | sed 's/.*ID //')${N}) — ADB в этом режиме не работает."	warn "The panel is in Loader/MaskROM mode now (${B}$(rk_usb | sed 's/.*ID //')${N}) — ADB does not work in this mode."
+if yes_no "Перезагрузить панель в Android (rkdeveloptool rd), чтобы подключиться по ADB?"; then	if yes_no "Reboot the panel into Android (rkdeveloptool rd) to connect over ADB?"; then
+say "Жду загрузки Android и ADB по USB (до 3 минут)"; wait=180	say "Waiting for Android to boot and ADB over USB (up to 3 minutes)"; wait=180
+echo "  Бэкап в этом режиме: меню 1 → 2. Вернуть панель в Android: sudo rkdeveloptool rd или выключить питание."	echo "  Backup in this mode: menu 1 → 2. Return the panel to Android: sudo rkdeveloptool rd or power it off."
+rk_present && warn "Панель подключена по USB в режиме Loader/MaskROM — поэтому ADB недоступен. Бэкап в этом режиме: меню 1 → 2."	rk_present && warn "The panel is on USB in Loader/MaskROM mode — that is why ADB is unavailable. Backup in this mode: menu 1 → 2."

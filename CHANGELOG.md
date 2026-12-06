@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 1.9 — 2026-12-06
+- EN: If the panel is already in Loader/MaskROM, the USB ADB connection no longer shows the "enable USB debugging" instructions and does not wait 90 s: it says ADB does not work in this mode and offers to reboot the panel into Android (rkdeveloptool rd) or use menu 1 → 2. A network ADB failure also mentions Loader mode.
+- RU: Если панель уже в Loader/MaskROM, подключение по USB через ADB больше не выводит инструкцию про «Отладку по USB» и не ждёт 90 с: скрипт сообщает, что ADB в этом режиме не работает, и предлагает перезагрузить панель в Android (rkdeveloptool rd) или использовать меню 1 → 2. При ошибке сетевого ADB тоже подсказывает про Loader.
+
 ## 1.8 — 2026-12-06
 - EN: "Switching the panel to Loader mode" no longer hangs: `adb reboot loader` (often stuck over network ADB) and `adb get-state` are time-limited; a reminder that Loader also needs a USB cable when the panel is connected over the network.
 - RU: «Перевожу панель в режим Loader» больше не зависает: `adb reboot loader` (по сетевому ADB часто не возвращается) и `adb get-state` ограничены по времени; напоминание, что для Loader при подключении по сети нужен и USB-кабель.

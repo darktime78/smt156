@@ -18,7 +18,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="1.8"
+VERSION="1.9"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- язык интерфейса: --lang ru|en, SMT156_LANG или локаль системы ($LANG)
 THIS_LANG=ru
@@ -78,12 +78,24 @@ ash() { adb -s "$SERIAL" shell "$@" 2>/dev/null | tr -d '\r'; }
 adb_alive() { [[ -n "$SERIAL" ]] && [[ "$(timeout 10 adb -s "$SERIAL" get-state 2>/dev/null)" == "device" ]]; }
 
 connect_usb() {
-  say "Подключение по USB"
-  echo "На панели: Настройки → О планшете → 7× «Номер сборки» → Для разработчиков → «Отладка по USB»."
-  echo "Подключите кабель USB-C с передачей данных и подтвердите ключ на экране панели."
+  local wait=90
+  if rk_present; then   # панель в Loader/MaskROM: ADB там не работает, инструкция про отладку не нужна
+    warn "Панель сейчас в режиме Loader/MaskROM (${B}$(rk_usb | sed 's/.*ID //')${N}) — ADB в этом режиме не работает."
+    if yes_no "Перезагрузить панель в Android (rkdeveloptool rd), чтобы подключиться по ADB?"; then
+      rk rd >/dev/null 2>&1 || sudo rkdeveloptool rd >/dev/null 2>&1
+      say "Жду загрузки Android и ADB по USB (до 3 минут)"; wait=180
+    else
+      echo "  Бэкап в этом режиме: меню 1 → 2. Вернуть панель в Android: sudo rkdeveloptool rd или выключить питание."
+      return 1
+    fi
+  else
+    say "Подключение по USB"
+    echo "На панели: Настройки → О планшете → 7× «Номер сборки» → Для разработчиков → «Отладка по USB»."
+    echo "Подключите кабель USB-C с передачей данных и подтвердите ключ на экране панели."
+  fi
   adb start-server >/dev/null 2>&1
-  if ! timeout 90 adb wait-for-usb-device 2>/dev/null; then
-    err "Панель не появилась по USB за 90 с (проверьте кабель, режим USB «Device», отладку)."; return 1
+  if ! timeout "$wait" adb wait-for-usb-device 2>/dev/null; then
+    err "Панель не появилась по USB за $wait с (проверьте кабель, режим USB «Device», отладку)."; return 1
   fi
   SERIAL=$(adb devices | awk 'NR>1 && $2=="device" && $1 !~ /:/ {print $1; exit}')
   [[ -n "$SERIAL" ]] || { err "Устройство не авторизовано — подтвердите отладку на экране панели."; return 1; }
@@ -110,6 +122,7 @@ connect_net() {
     sleep 8; adb_alive && { LINK=net; PANEL_IP="$ip"; save_conf; ok "Сеть: $SERIAL"; return 0; }
   fi
   err "ADB по сети на $ip:$ADB_PORT недоступен."
+  rk_present && warn "Панель подключена по USB в режиме Loader/MaskROM — поэтому ADB недоступен. Бэкап в этом режиме: меню 1 → 2."
   echo "    После перезагрузки панели сетевой ADB выключается. Его включают один раз по USB."
   return 1
 }

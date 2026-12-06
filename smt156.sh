@@ -18,7 +18,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="1.8"
+VERSION="1.9"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -78,12 +78,24 @@ ash() { adb -s "$SERIAL" shell "$@" 2>/dev/null | tr -d '\r'; }
 adb_alive() { [[ -n "$SERIAL" ]] && [[ "$(timeout 10 adb -s "$SERIAL" get-state 2>/dev/null)" == "device" ]]; }
 
 connect_usb() {
-  say "USB connection"
-  echo "On the panel: Settings → About tablet → tap «Build number» 7× → Developer options → «USB debugging»."
-  echo "Connect a USB-C data cable and accept the key prompt on the panel screen."
+  local wait=90
+  if rk_present; then   # panel in Loader/MaskROM: ADB does not work there, no need for the debugging instructions
+    warn "The panel is in Loader/MaskROM mode now (${B}$(rk_usb | sed 's/.*ID //')${N}) — ADB does not work in this mode."
+    if yes_no "Reboot the panel into Android (rkdeveloptool rd) to connect over ADB?"; then
+      rk rd >/dev/null 2>&1 || sudo rkdeveloptool rd >/dev/null 2>&1
+      say "Waiting for Android to boot and ADB over USB (up to 3 minutes)"; wait=180
+    else
+      echo "  Backup in this mode: menu 1 → 2. Return the panel to Android: sudo rkdeveloptool rd or power it off."
+      return 1
+    fi
+  else
+    say "USB connection"
+    echo "On the panel: Settings → About tablet → tap «Build number» 7× → Developer options → «USB debugging»."
+    echo "Connect a USB-C data cable and accept the key prompt on the panel screen."
+  fi
   adb start-server >/dev/null 2>&1
-  if ! timeout 90 adb wait-for-usb-device 2>/dev/null; then
-    err "Panel did not appear on USB within 90 s (check the cable, USB mode «Device», debugging)."; return 1
+  if ! timeout "$wait" adb wait-for-usb-device 2>/dev/null; then
+    err "Panel did not appear on USB within $wait s (check the cable, USB mode «Device», debugging)."; return 1
   fi
   SERIAL=$(adb devices | awk 'NR>1 && $2=="device" && $1 !~ /:/ {print $1; exit}')
   [[ -n "$SERIAL" ]] || { err "Device not authorized — accept debugging on the panel screen."; return 1; }
@@ -110,6 +122,7 @@ connect_net() {
     sleep 8; adb_alive && { LINK=net; PANEL_IP="$ip"; save_conf; ok "Network: $SERIAL"; return 0; }
   fi
   err "ADB over network at $ip:$ADB_PORT is unavailable."
+  rk_present && warn "The panel is on USB in Loader/MaskROM mode — that is why ADB is unavailable. Backup in this mode: menu 1 → 2."
   echo "    Network ADB is turned off after a panel reboot. Enable it once over USB."
   return 1
 }
