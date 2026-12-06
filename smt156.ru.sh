@@ -18,7 +18,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="1.6"
+VERSION="1.7"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- язык интерфейса: --lang ru|en, SMT156_LANG или локаль системы ($LANG)
 THIS_LANG=ru
@@ -202,27 +202,43 @@ rk_udev_rule() { # правило udev: доступ к устройствам R
   sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=2207
   ok "Правило udev: $f"
 }
-rk_access() { # проверить права на USB-устройство; при необходимости — udev или sudo
+rk_access() { # убедиться, что rkdeveloptool видит панель и может читать; при необходимости — udev или sudo
   RK_SUDO=""
-  local n; n=$(rk_usb_node)
-  if [[ -n "$n" && ! -w "$n" ]] || rk_noaccess; then
+  local n need=0; n=$(rk_usb_node)
+  if [[ -z "$(rk_mode)" ]]; then
+    [[ -n "$(rk_usb)" ]] || { err "Устройство Rockchip на USB не найдено."; rk_help; return 1; }
+    warn "lsusb видит панель ($(rk_usb)), а «rkdeveloptool ld» — нет: $(rkdeveloptool ld 2>&1 | head -1)"
+    need=1
+  elif [[ -n "$n" && ! -w "$n" ]] || rk_noaccess; then
     warn "Нет прав на USB-устройство Rockchip${n:+ ($n)}: без них rkdeveloptool видит панель, но не может читать память."
-    echo "  1) Установить правило udev (рекомендуется, один раз; нужен sudo)"
-    echo "  2) Запускать rkdeveloptool через sudo в этом сеансе"
-    if [[ "$(ask "Выбор" 1)" == 1 ]] && rk_udev_rule; then
-      sleep 2; n=$(rk_usb_node)
-      if [[ -n "$n" && -w "$n" ]] && ! rk_noaccess; then ok "Доступ к панели есть"; return 0; fi
-      warn "Правило установлено, но к уже подключённому устройству не применилось — работаю через sudo."
-      echo "  (в следующий раз переподключите USB-кабель — sudo не понадобится)"
-    fi
-    RK_SUDO=sudo
-    sudo -v || return 1
-    rk_noaccess && { err "Даже с sudo rkdeveloptool не открывает устройство."; return 1; }
+    need=1
   fi
-  return 0
+  (( need )) || return 0
+  echo "  1) Установить правило udev (рекомендуется, один раз; нужен sudo)"
+  echo "  2) Запускать rkdeveloptool через sudo в этом сеансе"
+  if [[ "$(ask "Выбор" 1)" == 1 ]] && rk_udev_rule; then
+    sleep 2; n=$(rk_usb_node)
+    if [[ -n "$(rk_mode)" ]] && ! rk_noaccess; then ok "Доступ к панели есть"; return 0; fi
+    warn "Правило установлено, но к уже подключённому устройству не применилось — работаю через sudo."
+    echo "  (в следующий раз переподключите USB-кабель — sudo не понадобится)"
+  fi
+  RK_SUDO=sudo
+  sudo -v || return 1
+  if [[ -z "$(rk_mode)" ]]; then
+    err "Даже с sudo rkdeveloptool не видит устройство: $(rk ld 2>&1 | head -1)"
+    echo "  Версия: $(rkdeveloptool -v 2>&1 | head -1). Переподключите кабель в другой порт ПК (USB 2.0, без хаба)"
+    echo "  и обновите rkdeveloptool: yay -S rkdeveloptool-git --rebuild"
+    return 1
+  fi
+  rk_noaccess && { err "Даже с sudo rkdeveloptool не открывает устройство."; return 1; }
+  ok "Доступ через sudo: $(rk ld 2>/dev/null | head -1)"
 }
 rk_noaccess() { grep -qiE 'Comm Object failed|LIBUSB_ERROR_ACCESS|open.*fail' <<<"$(rk rfi 2>&1)"; }
-rk_mode() { rk ld 2>/dev/null | grep -oE 'Mode=[A-Za-z]+' | head -1 | cut -d= -f2; }
+rk_mode() { # Loader | Maskrom | пусто. rkdeveloptool пишет «… LocationID=303 Loader», upgrade_tool — «Mode=Loader»
+  local m; m=$(rk ld 2>/dev/null | grep -m1 -oiE '(Mode=)?\b(loader|maskrom)\b' | sed 's/^Mode=//I')
+  case "${m,,}" in loader) echo Loader ;; maskrom) echo Maskrom ;; esac
+}
+rk_present() { [[ -n "$(rk_mode)" || -n "$(rk_usb)" ]]; } # панель на USB как устройство Rockchip
 rk_help() { # почему ПК не видит панель в Loader и что делать
   say "Проверка USB"
   local l; l=$(rk_usb)
@@ -252,7 +268,7 @@ wait_loader() {
   local i
   while :; do
     for i in $(seq 1 90); do
-      if rk ld 2>/dev/null | grep -qE "Mode=(Loader|Maskrom)"; then ok "$(rk ld 2>/dev/null | head -1)"; return 0; fi
+      if rk_present; then ok "Rockchip на USB: $(rk ld 2>/dev/null | head -1 || true) $(rk_usb)"; return 0; fi
       if (( i > 40 )) && adb devices 2>/dev/null | grep -qw device; then
         warn "Панель загрузила Android вместо Loader — прошивка не поддерживает «reboot loader»."; break
       fi
@@ -266,7 +282,7 @@ wait_loader() {
 }
 to_loader() {
   rk_check || return 1
-  if rk ld 2>/dev/null | grep -q "Mode="; then ok "Панель уже в режиме Loader/MaskROM"
+  if rk_present; then ok "Панель уже в режиме Loader/MaskROM: $(rk_usb)"
   else
     say "Перевожу панель в режим Loader (USB-кабель должен быть подключён к ПК)"
     if adb_alive; then a reboot loader >/dev/null 2>&1
@@ -573,8 +589,8 @@ menu_backup() {
   case "$(ask "Выбор" 1)" in
     1) connect_panel || return; mkdir -p "$d"; backup_light "$d"; backup_adb_full "$d"; split_image "$d"; finish_backup "$d" ;;
     2) rk_check || return
-       if [[ -n "$(rk_mode)" ]]; then
-         ok "Панель уже в режиме $(rk_mode) — лёгкий бэкап через ADB пропускаю"; mkdir -p "$d"
+       if rk_present; then
+         ok "Панель уже в режиме Loader/MaskROM — лёгкий бэкап через ADB пропускаю"; mkdir -p "$d"
        else
          connect_panel || { rk_help; return; }
          mkdir -p "$d"; backup_light "$d"

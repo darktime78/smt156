@@ -308,6 +308,7 @@ After `reboot loader` the boot logo stays on the screen — that is what Loader 
 | --- | --- | --- |
 | `lsusb \| grep 2207` is empty | the PC does not see the panel on USB | USB-C data cable into the panel's USB-C port, directly into the PC, no hub |
 | `2207:350a` present, `rkdeveloptool rfi` → `Creating Comm Object failed` | no permissions on the USB device | the script offers a udev rule `/etc/udev/rules.d/99-rk-rockusb.rules` or sudo; reconnect the cable after the rule |
+| `2207:350a` present but the script says it «did not enter Loader mode» | before 1.7 the script looked for `Mode=` in `rkdeveloptool ld` output, while rkdeveloptool prints just `Loader` | update the script to 1.7 |
 | the panel is already on the logo but menu 1 → 2 waits for ADB | older script versions looked for ADB first | since 1.6 the script detects that the panel is already in Loader and reads the memory right away |
 | Android booted after `reboot loader` | the firmware does not support entering Loader | Recovery/Update button while applying power, or an ADB backup (menu 1 → 1) |
 
