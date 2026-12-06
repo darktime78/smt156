@@ -797,3 +797,53 @@ echo "  2) Состояние и лог"	echo "  2) Status and log"
 echo "  3) Открыть доступ к ИК-приёмнику и датчику климата (после каждой перезагрузки, нужен root)"	echo "  3) Open access to the IR receiver and climate sensor (after every reboot, needs root)"
 echo "  4) Удалить"	echo "  4) Remove"
 echo "  7) Мост реле / IO / ИК → Home Assistant (panel_bridge)"	echo "  7) Relay / IO / IR bridge → Home Assistant (panel_bridge)"
+#   8) Установка APK — файлы с ПК (.apk/.apks/.xapk/.apkm, папка), F-Droid; удаление  (./smt156.sh apk файл.apk …)	#   8) APK installation — files from the PC (.apk/.apks/.xapk/.apkm, folder), F-Droid; removal  (./smt156.sh apk file.apk …)
+if yes_no "Скачать и установить их из F-Droid сейчас?" && fdroid_install "${miss[@]}"; then	if yes_no "Download and install them from F-Droid now?" && fdroid_install "${miss[@]}"; then
+warn "Откройте на панели Termux и Termux:Boot по одному разу (Termux — дождаться «~ \$»), затем повторите пункт 7 → 1."	warn "Open Termux and Termux:Boot on the panel once each (Termux — wait for «~ \$»), then repeat item 7 → 1."
+#  8. УСТАНОВКА APK	#  8. APK INSTALLATION
+apk_explain() { # apk_explain <вывод adb install> — понятное объяснение ошибки	apk_explain() { # apk_explain <adb install output> — a plain explanation of the error
+*UPDATE_INCOMPATIBLE*)  echo "  Подпись не совпадает с уже установленным приложением: удалите старое (меню 8 → 4) и повторите." ;;	*UPDATE_INCOMPATIBLE*)  echo "  The signature does not match the installed app: remove the old one (menu 8 → 4) and retry." ;;
+*VERSION_DOWNGRADE*)    echo "  На панели версия новее. Понизить версию можно с ключом -d (скрипт предложит)." ;;	*VERSION_DOWNGRADE*)    echo "  The panel has a newer version. Downgrading is possible with -d (the script will offer it)." ;;
+*NO_MATCHING_ABIS*)     echo "  APK собран не для этого процессора. Панели нужен arm64-v8a или armeabi-v7a: $(ash getprop ro.product.cpu.abilist)." ;;	*NO_MATCHING_ABIS*)     echo "  The APK is built for another CPU. The panel needs arm64-v8a or armeabi-v7a: $(ash getprop ro.product.cpu.abilist)." ;;
+*OLDER_SDK*)            echo "  Приложению нужна версия Android новее, чем Android $(ash getprop ro.build.version.release) на панели." ;;	*OLDER_SDK*)            echo "  The app needs a newer Android than Android $(ash getprop ro.build.version.release) on the panel." ;;
+*INSUFFICIENT_STORAGE*) echo "  На панели не хватает места." ;;	*INSUFFICIENT_STORAGE*) echo "  Not enough storage on the panel." ;;
+*INVALID_APK*|*PARSE_FAILED*) echo "  Файл повреждён или это не APK." ;;	*INVALID_APK*|*PARSE_FAILED*) echo "  The file is damaged or is not an APK." ;;
+*MISSING_SPLIT*)        echo "  Это разделённое приложение: нужны все части (.apks/.xapk/.apkm или папка с base.apk и split_*.apk)." ;;	*MISSING_SPLIT*)        echo "  This is a split app: all parts are needed (.apks/.xapk/.apkm or a folder with base.apk and split_*.apk)." ;;
+apk_install_one() { # apk_install_one <файл.apk|.apks|.xapk|.apkm|папка> — с флагами из APK_FLAGS	apk_install_one() { # apk_install_one <file.apk|.apks|.xapk|.apkm|folder> — with flags from APK_FLAGS
+[[ "${f,,}" == *.xapk ]] && unzip -l "$f" 2>/dev/null | grep -qi '\.obb' && warn "В .xapk есть данные OBB — их скрипт не копирует (Android/obb/<пакет>/ вручную)."	[[ "${f,,}" == *.xapk ]] && unzip -l "$f" 2>/dev/null | grep -qi '\.obb' && warn "The .xapk contains OBB data — the script does not copy it (Android/obb/<package>/ manually)."
+((${#parts[@]})) || { err "Нет APK в $f"; [[ -n "${tmp:-}" ]] && rm -rf "$tmp"; return 1; }	((${#parts[@]})) || { err "No APK in $f"; [[ -n "${tmp:-}" ]] && rm -rf "$tmp"; return 1; }
+printf '  %-40s ' "$(basename "$f")$( ((${#parts[@]} > 1)) && echo " (частей: ${#parts[@]})")"	printf '  %-40s ' "$(basename "$f")$( ((${#parts[@]} > 1)) && echo " (${#parts[@]} parts)")"
+echo "${R}ошибка${N}: $(grep -oE 'INSTALL_[A-Z_]+|Failure \[[^]]*\]' <<<"$out" | head -1)"	echo "${R}error${N}: $(grep -oE 'INSTALL_[A-Z_]+|Failure \[[^]]*\]' <<<"$out" | head -1)"
+if [[ "$out" == *VERSION_DOWNGRADE* ]] && yes_no "Установить с понижением версии (-d)?"; then	if [[ "$out" == *VERSION_DOWNGRADE* ]] && yes_no "Install with a version downgrade (-d)?"; then
+p=$(ask "Путь к APK (.apk/.apks/.xapk/.apkm) или к папке с ними")	p=$(ask "Path to an APK (.apk/.apks/.xapk/.apkm) or a folder with them")
+p="${p/#\~/$HOME}"; [[ -e "$p" ]] || { err "Не найдено: $p"; return 1; }	p="${p/#\~/$HOME}"; [[ -e "$p" ]] || { err "Not found: $p"; return 1; }
+if compgen -G "$p/base.apk" >/dev/null || compgen -G "$p/split_*.apk" >/dev/null; then list=("$p")   # одно разделённое приложение	if compgen -G "$p/base.apk" >/dev/null || compgen -G "$p/split_*.apk" >/dev/null; then list=("$p")   # a single split app
+((${#list[@]})) || { err "В $p нет APK"; return 1; }	((${#list[@]})) || { err "No APK in $p"; return 1; }
+echo "К установке: ${#list[@]}"	echo "To install: ${#list[@]}"
+yes_no "Сразу выдать приложениям все разрешения (-g; удобно для киоска, но приложение получит всё, что просит)?" && APK_FLAGS+=(-g)	yes_no "Grant all permissions to the apps right away (-g; handy for a kiosk, but the app gets everything it asks for)?" && APK_FLAGS+=(-g)
+(( bad )) && warn "Не установлено: $bad из ${#list[@]}" || ok "Установлено: ${#list[@]}"	(( bad )) && warn "Not installed: $bad of ${#list[@]}" || ok "Installed: ${#list[@]}"
+fdroid_install() { # fdroid_install <пакет…> — последняя рекомендуемая версия с f-droid.org	fdroid_install() { # fdroid_install <package…> — the latest suggested version from f-droid.org
+[[ "$code" =~ ^[0-9]+$ ]] || { err "$pkg: F-Droid не ответил"; bad=$((bad+1)); continue; }	[[ "$code" =~ ^[0-9]+$ ]] || { err "$pkg: F-Droid did not answer"; bad=$((bad+1)); continue; }
+&& mv -f "$d/${pkg}_$code.apk.part" "$d/${pkg}_$code.apk" || { rm -f "$d/${pkg}_$code.apk.part"; err "$pkg: загрузка не удалась"; bad=$((bad+1)); continue; }	&& mv -f "$d/${pkg}_$code.apk.part" "$d/${pkg}_$code.apk" || { rm -f "$d/${pkg}_$code.apk.part"; err "$pkg: download failed"; bad=$((bad+1)); continue; }
+say "Сторонние приложения на панели"	say "Third-party apps on the panel"
+((${#pk[@]})) || { warn "Сторонних приложений нет"; return; }	((${#pk[@]})) || { warn "No third-party apps"; return; }
+sel=$(ask "Номер (или имя пакета)")	sel=$(ask "Number (or package name)")
+[[ "$sel" =~ $PA_PATTERN ]] && warn "Это Panel Assistant — удаляйте его через меню 2 → 1 (вернёт заводской лаунчер)."	[[ "$sel" =~ $PA_PATTERN ]] && warn "This is Panel Assistant — remove it via menu 2 → 1 (restores the stock launcher)."
+confirm_word "Удалить $sel с панели (данные приложения тоже удалятся)?" || return	confirm_word "Remove $sel from the panel (the app data is removed too)?" || return
+a uninstall "$sel" 2>&1 | grep -q Success && ok "Удалён $sel" || err "Не удалось удалить $sel"	a uninstall "$sel" 2>&1 | grep -q Success && ok "Removed $sel" || err "Could not remove $sel"
+echo "${B}8. Установка APK${N}"	echo "${B}8. APK installation${N}"
+echo "  1) Установить с ПК: файл .apk / .apks / .xapk / .apkm или папку с APK"	echo "  1) Install from the PC: a .apk / .apks / .xapk / .apkm file or a folder with APKs"
+echo "  2) Установить из F-Droid: Termux + Termux:Boot (для моста, меню 7)"	echo "  2) Install from F-Droid: Termux + Termux:Boot (for the bridge, menu 7)"
+echo "  3) Установить из F-Droid по имени пакета"	echo "  3) Install from F-Droid by package name"
+echo "  4) Удалить приложение"	echo "  4) Remove an app"
+echo "  5) Список установленных приложений"	echo "  5) List installed apps"
+2) fdroid_install com.termux com.termux.boot && echo "Откройте на панели Termux и Termux:Boot по одному разу." ;;	2) fdroid_install com.termux com.termux.boot && echo "Open Termux and Termux:Boot on the panel once each." ;;
+3) local p; p=$(ask "Пакет(ы) через пробел, например com.termux.api"); [[ -n "$p" ]] && fdroid_install $p ;;	3) local p; p=$(ask "Package(s) separated by spaces, e.g. com.termux.api"); [[ -n "$p" ]] && fdroid_install $p ;;
+echo "  8) Установка APK (файлы с ПК, F-Droid), удаление приложений"	echo "  8) APK installation (files from the PC, F-Droid), app removal"
+fdroid_install() { # fdroid_install <пакет…> — рекомендуемая версия с f-droid.org (с запасными вариантами)	fdroid_install() { # fdroid_install <package…> — the suggested version from f-droid.org (with fallbacks)
+# suggestedVersionCode, затем все опубликованные versionCode (бывает, что рекомендуемой сборки ещё нет,	# suggestedVersionCode, then every published versionCode (the suggested build may not exist yet,
+# а у некоторых приложений отдельные сборки под разные процессоры)	# and some apps have separate builds for different CPUs)
+[[ -n "$codes" ]] || { err "$pkg: F-Droid не ответил или такого пакета нет"; bad=$((bad+1)); continue; }	[[ -n "$codes" ]] || { err "$pkg: F-Droid did not answer or there is no such package"; bad=$((bad+1)); continue; }
+if grep -q Success <<<"$out"; then ok "$pkg (versionCode $code) установлен"; done=yes; break; fi	if grep -q Success <<<"$out"; then ok "$pkg (versionCode $code) installed"; done=yes; break; fi
+grep -q NO_MATCHING_ABIS <<<"$out" && continue            # сборка под другой процессор — пробуем следующую	grep -q NO_MATCHING_ABIS <<<"$out" && continue            # a build for another CPU — try the next one
+[[ $done == yes ]] || { [[ -z "${out:-}" ]] && err "$pkg: ни одну сборку не удалось скачать"; bad=$((bad+1)); }	[[ $done == yes ]] || { [[ -z "${out:-}" ]] && err "$pkg: no build could be downloaded"; bad=$((bad+1)); }

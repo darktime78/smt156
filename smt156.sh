@@ -10,6 +10,7 @@
 #   5) Device README
 #   6) Zigbee → Home Assistant — EFR32 bridge for ZHA (EZSP over TCP), MQTT mode, module firmware
 #   7) Relay/IO/IR bridge → Home Assistant — panel_bridge in Termux on the panel (MQTT)
+#   8) APK installation — files from the PC (.apk/.apks/.xapk/.apkm, folder), F-Droid; removal  (./smt156.sh apk file.apk …)
 #
 #  Dependencies: sudo pacman -S --needed android-tools android-udev gptfdisk zstd pv mosquitto curl python-pipx
 #                pipx install universal-silabs-flasher  (Zigbee module firmware, menu 6)
@@ -19,7 +20,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="2.6"
+VERSION="2.7"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -1998,6 +1999,10 @@ EOF
   for p in com.termux com.termux.boot; do ash pm list packages "$p" | grep -qx "package:$p" || miss+=("$p"); done
   if ((${#miss[@]})); then
     err "Missing on the panel: ${miss[*]}"
+    if yes_no "Download and install them from F-Droid now?" && fdroid_install "${miss[@]}"; then
+      warn "Open Termux and Termux:Boot on the panel once each (Termux — wait for «~ \$»), then repeat item 7 → 1."
+      return 0
+    fi
     echo "  Install from F-Droid: https://f-droid.org/packages/com.termux/ and https://f-droid.org/packages/com.termux.boot/"
     echo "  (or download the APKs on the PC and: adb install <file.apk>), open Termux and Termux:Boot once each, repeat this item."
     return 1
@@ -2103,6 +2108,132 @@ menu_bridge() {
   esac
 }
 
+# =============================================================================
+#  8. APK INSTALLATION
+# =============================================================================
+apk_explain() { # apk_explain <adb install output> — a plain explanation of the error
+  case "$1" in
+    *UPDATE_INCOMPATIBLE*)  echo "  The signature does not match the installed app: remove the old one (menu 8 → 4) and retry." ;;
+    *VERSION_DOWNGRADE*)    echo "  The panel has a newer version. Downgrading is possible with -d (the script will offer it)." ;;
+    *NO_MATCHING_ABIS*)     echo "  The APK is built for another CPU. The panel needs arm64-v8a or armeabi-v7a: $(ash getprop ro.product.cpu.abilist)." ;;
+    *OLDER_SDK*)            echo "  The app needs a newer Android than Android $(ash getprop ro.build.version.release) on the panel." ;;
+    *INSUFFICIENT_STORAGE*) echo "  Not enough storage on the panel." ;;
+    *INVALID_APK*|*PARSE_FAILED*) echo "  The file is damaged or is not an APK." ;;
+    *MISSING_SPLIT*)        echo "  This is a split app: all parts are needed (.apks/.xapk/.apkm or a folder with base.apk and split_*.apk)." ;;
+  esac
+}
+
+apk_install_one() { # apk_install_one <file.apk|.apks|.xapk|.apkm|folder> — with flags from APK_FLAGS
+  local f="$1" out tmp parts=()
+  case "${f,,}" in
+    *.apks|*.xapk|*.apkm)
+      need unzip "sudo pacman -S unzip" || return 1
+      tmp=$(mktemp -d); unzip -qo "$f" '*.apk' -d "$tmp" 2>/dev/null
+      mapfile -t parts < <(find "$tmp" -name '*.apk' | sort)
+      [[ "${f,,}" == *.xapk ]] && unzip -l "$f" 2>/dev/null | grep -qi '\.obb' && warn "The .xapk contains OBB data — the script does not copy it (Android/obb/<package>/ manually)."
+      ;;
+    *) if [[ -d "$f" ]]; then mapfile -t parts < <(find "$f" -maxdepth 1 -iname '*.apk' | sort); else parts=("$f"); fi ;;
+  esac
+  ((${#parts[@]})) || { err "No APK in $f"; [[ -n "${tmp:-}" ]] && rm -rf "$tmp"; return 1; }
+  printf '  %-40s ' "$(basename "$f")$( ((${#parts[@]} > 1)) && echo " (${#parts[@]} parts)")"
+  if ((${#parts[@]} > 1)); then out=$(a install-multiple "${APK_FLAGS[@]}" "${parts[@]}" 2>&1)
+  else out=$(a install "${APK_FLAGS[@]}" "${parts[0]}" 2>&1); fi
+  [[ -n "${tmp:-}" ]] && rm -rf "$tmp"
+  if grep -q Success <<<"$out"; then echo "${G}ok${N}"; return 0; fi
+  echo "${R}error${N}: $(grep -oE 'INSTALL_[A-Z_]+|Failure \[[^]]*\]' <<<"$out" | head -1)"
+  apk_explain "$out"
+  if [[ "$out" == *VERSION_DOWNGRADE* ]] && yes_no "Install with a version downgrade (-d)?"; then
+    APK_FLAGS+=(-d); apk_install_one "$f"; local rc=$?; unset 'APK_FLAGS[-1]'; return $rc
+  fi
+  return 1
+}
+
+apk_install_files() {
+  connect_panel || return
+  local p f list=() bad=0
+  p=$(ask "Path to an APK (.apk/.apks/.xapk/.apkm) or a folder with them")
+  p="${p/#\~/$HOME}"; [[ -e "$p" ]] || { err "Not found: $p"; return 1; }
+  if [[ -d "$p" ]]; then
+    if compgen -G "$p/base.apk" >/dev/null || compgen -G "$p/split_*.apk" >/dev/null; then list=("$p")   # a single split app
+    else mapfile -t list < <(find "$p" -maxdepth 1 -type f \( -iname '*.apk' -o -iname '*.apks' -o -iname '*.xapk' -o -iname '*.apkm' \) | sort); fi
+  else list=("$p"); fi
+  ((${#list[@]})) || { err "No APK in $p"; return 1; }
+  echo "To install: ${#list[@]}"
+  APK_FLAGS=(-r)
+  yes_no "Grant all permissions to the apps right away (-g; handy for a kiosk, but the app gets everything it asks for)?" && APK_FLAGS+=(-g)
+  for f in "${list[@]}"; do apk_install_one "$f" || bad=$((bad+1)); done
+  (( bad )) && warn "Not installed: $bad of ${#list[@]}" || ok "Installed: ${#list[@]}"
+}
+
+fdroid_install() { # fdroid_install <package…> — the suggested version from f-droid.org (with fallbacks)
+  connect_panel || return
+  need curl "sudo pacman -S curl" || return 1
+  local pkg code codes d="$WORKDIR/apk" bad=0 done out
+  mkdir -p "$d"; APK_FLAGS=(-r)
+  for pkg in "$@"; do
+    # suggestedVersionCode, then every published versionCode (the suggested build may not exist yet,
+    # and some apps have separate builds for different CPUs)
+    codes=$(curl -fsS -m 20 "https://f-droid.org/api/v1/packages/$pkg" | python3 -I -c 'import json,sys
+j=json.load(sys.stdin); c=[j.get("suggestedVersionCode")]+[p["versionCode"] for p in j.get("packages",[])]
+print(" ".join(dict.fromkeys(str(x) for x in c if x)))' 2>/dev/null)
+    [[ -n "$codes" ]] || { err "$pkg: F-Droid did not answer or there is no such package"; bad=$((bad+1)); continue; }
+    done=no; out=""
+    for code in $codes; do
+      if [[ ! -s "$d/${pkg}_$code.apk" ]]; then
+        curl -fsL -m 300 --retry 2 -o "$d/${pkg}_$code.apk.part" "https://f-droid.org/repo/${pkg}_$code.apk" \
+          && mv -f "$d/${pkg}_$code.apk.part" "$d/${pkg}_$code.apk" || { rm -f "$d/${pkg}_$code.apk.part"; continue; }
+      fi
+      out=$(a install "${APK_FLAGS[@]}" "$d/${pkg}_$code.apk" 2>&1)
+      if grep -q Success <<<"$out"; then ok "$pkg (versionCode $code) installed"; done=yes; break; fi
+      grep -q NO_MATCHING_ABIS <<<"$out" && continue            # a build for another CPU — try the next one
+      err "$pkg: $(grep -oE 'INSTALL_[A-Z_]+' <<<"$out" | head -1)"; apk_explain "$out"; break
+    done
+    [[ $done == yes ]] || { [[ -z "${out:-}" ]] && err "$pkg: no build could be downloaded"; bad=$((bad+1)); }
+  done
+  return $bad
+}
+
+apk_list() {
+  connect_panel || return
+  say "Third-party apps on the panel"
+  local p
+  for p in $(ash pm list packages -3 | cut -d: -f2 | sort); do
+    printf '  %-45s %s\n' "$p" "$(ash dumpsys package "$p" | grep -m1 versionName | sed 's/.*=//')"
+  done
+}
+
+apk_uninstall() {
+  connect_panel || return
+  local pk sel
+  mapfile -t pk < <(ash pm list packages -3 | cut -d: -f2 | sort)
+  ((${#pk[@]})) || { warn "No third-party apps"; return; }
+  local i; for i in "${!pk[@]}"; do printf '  %2d) %s\n' $((i+1)) "${pk[$i]}"; done
+  sel=$(ask "Number (or package name)")
+  [[ "$sel" =~ ^[0-9]+$ ]] && (( sel>=1 && sel<=${#pk[@]} )) && sel=${pk[$((sel-1))]}
+  [[ -n "$sel" ]] || return
+  [[ "$sel" =~ $PA_PATTERN ]] && warn "This is Panel Assistant — remove it via menu 2 → 1 (restores the stock launcher)."
+  confirm_word "Remove $sel from the panel (the app data is removed too)?" || return
+  a uninstall "$sel" 2>&1 | grep -q Success && ok "Removed $sel" || err "Could not remove $sel"
+}
+
+menu_apk() {
+  echo "${B}8. APK installation${N}"
+  echo "  1) Install from the PC: a .apk / .apks / .xapk / .apkm file or a folder with APKs"
+  echo "  2) Install from F-Droid: Termux + Termux:Boot (for the bridge, menu 7)"
+  echo "  3) Install from F-Droid by package name"
+  echo "  4) Remove an app"
+  echo "  5) List installed apps"
+  echo "  0) Back"
+  case "$(ask "Choice" 1)" in
+    1) apk_install_files ;;
+    2) fdroid_install com.termux com.termux.boot && echo "Open Termux and Termux:Boot on the panel once each." ;;
+    3) local p; p=$(ask "Package(s) separated by spaces, e.g. com.termux.api"); [[ -n "$p" ]] && fdroid_install $p ;;
+    4) apk_uninstall ;;
+    5) apk_list ;;
+    *) return ;;
+  esac
+}
+
 main_menu() {
   load_conf
   while true; do
@@ -2115,10 +2246,11 @@ main_menu() {
     echo "  5) Device README"
     echo "  6) Zigbee → Home Assistant (ZHA or MQTT)"
     echo "  7) Relay / IO / IR bridge → Home Assistant (panel_bridge)"
+    echo "  8) APK installation (files from the PC, F-Droid), app removal"
     echo "  c) Change connection      q) Quit"
     local c; read -r -p "Choice: " c || { echo; exit 0; }   # Ctrl+D — quit
     case "$c" in
-      1) menu_backup ;; 2) menu_rollback ;; 3) menu_flash ;; 4) menu_diag ;; 5) menu_readme ;; 6) menu_zigbee ;; 7) menu_bridge ;;
+      1) menu_backup ;; 2) menu_rollback ;; 3) menu_flash ;; 4) menu_diag ;; 5) menu_readme ;; 6) menu_zigbee ;; 7) menu_bridge ;; 8) menu_apk ;;
       c|C) SERIAL=""; LINK=""; ROOT=""; connect_panel ;;
       q|Q|0) exit 0 ;;
       *) warn "Unknown item" ;;
@@ -2134,6 +2266,7 @@ case "${1:-}" in
   zigbee)   load_conf; zigbee_info ;;
   zha)      load_conf; menu_zigbee ;;
   bridge)   load_conf; menu_bridge ;;
+  apk)      load_conf; shift; if (($#)); then connect_panel && { APK_FLAGS=(-r); for f in "$@"; do apk_install_one "$f"; done; }; else menu_apk; fi ;;
   readme)   load_conf; menu_readme ;;
   -h|--help) awk 'NR>1 && /^set -uo/ {exit} NR>1' "$0" | sed 's/^# \{0,1\}//' ;;
   *)        main_menu ;;

@@ -10,6 +10,7 @@
 #   5) README по устройству
 #   6) Zigbee → Home Assistant — мост EFR32 для ZHA (EZSP по TCP), режим MQTT, прошивка модуля
 #   7) Мост реле/IO/ИК → Home Assistant — panel_bridge в Termux на панели (MQTT)
+#   8) Установка APK — файлы с ПК (.apk/.apks/.xapk/.apkm, папка), F-Droid; удаление  (./smt156.sh apk файл.apk …)
 #
 #  Зависимости:  sudo pacman -S --needed android-tools android-udev gptfdisk zstd pv mosquitto curl python-pipx
 #                pipx install universal-silabs-flasher  (прошивка Zigbee-модуля, меню 6)
@@ -19,7 +20,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="2.6"
+VERSION="2.7"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- язык интерфейса: --lang ru|en, SMT156_LANG или локаль системы ($LANG)
 THIS_LANG=ru
@@ -1998,6 +1999,10 @@ EOF
   for p in com.termux com.termux.boot; do ash pm list packages "$p" | grep -qx "package:$p" || miss+=("$p"); done
   if ((${#miss[@]})); then
     err "На панели нет: ${miss[*]}"
+    if yes_no "Скачать и установить их из F-Droid сейчас?" && fdroid_install "${miss[@]}"; then
+      warn "Откройте на панели Termux и Termux:Boot по одному разу (Termux — дождаться «~ \$»), затем повторите пункт 7 → 1."
+      return 0
+    fi
     echo "  Установите из F-Droid: https://f-droid.org/packages/com.termux/ и https://f-droid.org/packages/com.termux.boot/"
     echo "  (или скачайте APK на ПК и: adb install <файл.apk>), откройте Termux и Termux:Boot по одному разу, повторите пункт."
     return 1
@@ -2103,6 +2108,132 @@ menu_bridge() {
   esac
 }
 
+# =============================================================================
+#  8. УСТАНОВКА APK
+# =============================================================================
+apk_explain() { # apk_explain <вывод adb install> — понятное объяснение ошибки
+  case "$1" in
+    *UPDATE_INCOMPATIBLE*)  echo "  Подпись не совпадает с уже установленным приложением: удалите старое (меню 8 → 4) и повторите." ;;
+    *VERSION_DOWNGRADE*)    echo "  На панели версия новее. Понизить версию можно с ключом -d (скрипт предложит)." ;;
+    *NO_MATCHING_ABIS*)     echo "  APK собран не для этого процессора. Панели нужен arm64-v8a или armeabi-v7a: $(ash getprop ro.product.cpu.abilist)." ;;
+    *OLDER_SDK*)            echo "  Приложению нужна версия Android новее, чем Android $(ash getprop ro.build.version.release) на панели." ;;
+    *INSUFFICIENT_STORAGE*) echo "  На панели не хватает места." ;;
+    *INVALID_APK*|*PARSE_FAILED*) echo "  Файл повреждён или это не APK." ;;
+    *MISSING_SPLIT*)        echo "  Это разделённое приложение: нужны все части (.apks/.xapk/.apkm или папка с base.apk и split_*.apk)." ;;
+  esac
+}
+
+apk_install_one() { # apk_install_one <файл.apk|.apks|.xapk|.apkm|папка> — с флагами из APK_FLAGS
+  local f="$1" out tmp parts=()
+  case "${f,,}" in
+    *.apks|*.xapk|*.apkm)
+      need unzip "sudo pacman -S unzip" || return 1
+      tmp=$(mktemp -d); unzip -qo "$f" '*.apk' -d "$tmp" 2>/dev/null
+      mapfile -t parts < <(find "$tmp" -name '*.apk' | sort)
+      [[ "${f,,}" == *.xapk ]] && unzip -l "$f" 2>/dev/null | grep -qi '\.obb' && warn "В .xapk есть данные OBB — их скрипт не копирует (Android/obb/<пакет>/ вручную)."
+      ;;
+    *) if [[ -d "$f" ]]; then mapfile -t parts < <(find "$f" -maxdepth 1 -iname '*.apk' | sort); else parts=("$f"); fi ;;
+  esac
+  ((${#parts[@]})) || { err "Нет APK в $f"; [[ -n "${tmp:-}" ]] && rm -rf "$tmp"; return 1; }
+  printf '  %-40s ' "$(basename "$f")$( ((${#parts[@]} > 1)) && echo " (частей: ${#parts[@]})")"
+  if ((${#parts[@]} > 1)); then out=$(a install-multiple "${APK_FLAGS[@]}" "${parts[@]}" 2>&1)
+  else out=$(a install "${APK_FLAGS[@]}" "${parts[0]}" 2>&1); fi
+  [[ -n "${tmp:-}" ]] && rm -rf "$tmp"
+  if grep -q Success <<<"$out"; then echo "${G}ok${N}"; return 0; fi
+  echo "${R}ошибка${N}: $(grep -oE 'INSTALL_[A-Z_]+|Failure \[[^]]*\]' <<<"$out" | head -1)"
+  apk_explain "$out"
+  if [[ "$out" == *VERSION_DOWNGRADE* ]] && yes_no "Установить с понижением версии (-d)?"; then
+    APK_FLAGS+=(-d); apk_install_one "$f"; local rc=$?; unset 'APK_FLAGS[-1]'; return $rc
+  fi
+  return 1
+}
+
+apk_install_files() {
+  connect_panel || return
+  local p f list=() bad=0
+  p=$(ask "Путь к APK (.apk/.apks/.xapk/.apkm) или к папке с ними")
+  p="${p/#\~/$HOME}"; [[ -e "$p" ]] || { err "Не найдено: $p"; return 1; }
+  if [[ -d "$p" ]]; then
+    if compgen -G "$p/base.apk" >/dev/null || compgen -G "$p/split_*.apk" >/dev/null; then list=("$p")   # одно разделённое приложение
+    else mapfile -t list < <(find "$p" -maxdepth 1 -type f \( -iname '*.apk' -o -iname '*.apks' -o -iname '*.xapk' -o -iname '*.apkm' \) | sort); fi
+  else list=("$p"); fi
+  ((${#list[@]})) || { err "В $p нет APK"; return 1; }
+  echo "К установке: ${#list[@]}"
+  APK_FLAGS=(-r)
+  yes_no "Сразу выдать приложениям все разрешения (-g; удобно для киоска, но приложение получит всё, что просит)?" && APK_FLAGS+=(-g)
+  for f in "${list[@]}"; do apk_install_one "$f" || bad=$((bad+1)); done
+  (( bad )) && warn "Не установлено: $bad из ${#list[@]}" || ok "Установлено: ${#list[@]}"
+}
+
+fdroid_install() { # fdroid_install <пакет…> — рекомендуемая версия с f-droid.org (с запасными вариантами)
+  connect_panel || return
+  need curl "sudo pacman -S curl" || return 1
+  local pkg code codes d="$WORKDIR/apk" bad=0 done out
+  mkdir -p "$d"; APK_FLAGS=(-r)
+  for pkg in "$@"; do
+    # suggestedVersionCode, затем все опубликованные versionCode (бывает, что рекомендуемой сборки ещё нет,
+    # а у некоторых приложений отдельные сборки под разные процессоры)
+    codes=$(curl -fsS -m 20 "https://f-droid.org/api/v1/packages/$pkg" | python3 -I -c 'import json,sys
+j=json.load(sys.stdin); c=[j.get("suggestedVersionCode")]+[p["versionCode"] for p in j.get("packages",[])]
+print(" ".join(dict.fromkeys(str(x) for x in c if x)))' 2>/dev/null)
+    [[ -n "$codes" ]] || { err "$pkg: F-Droid не ответил или такого пакета нет"; bad=$((bad+1)); continue; }
+    done=no; out=""
+    for code in $codes; do
+      if [[ ! -s "$d/${pkg}_$code.apk" ]]; then
+        curl -fsL -m 300 --retry 2 -o "$d/${pkg}_$code.apk.part" "https://f-droid.org/repo/${pkg}_$code.apk" \
+          && mv -f "$d/${pkg}_$code.apk.part" "$d/${pkg}_$code.apk" || { rm -f "$d/${pkg}_$code.apk.part"; continue; }
+      fi
+      out=$(a install "${APK_FLAGS[@]}" "$d/${pkg}_$code.apk" 2>&1)
+      if grep -q Success <<<"$out"; then ok "$pkg (versionCode $code) установлен"; done=yes; break; fi
+      grep -q NO_MATCHING_ABIS <<<"$out" && continue            # сборка под другой процессор — пробуем следующую
+      err "$pkg: $(grep -oE 'INSTALL_[A-Z_]+' <<<"$out" | head -1)"; apk_explain "$out"; break
+    done
+    [[ $done == yes ]] || { [[ -z "${out:-}" ]] && err "$pkg: ни одну сборку не удалось скачать"; bad=$((bad+1)); }
+  done
+  return $bad
+}
+
+apk_list() {
+  connect_panel || return
+  say "Сторонние приложения на панели"
+  local p
+  for p in $(ash pm list packages -3 | cut -d: -f2 | sort); do
+    printf '  %-45s %s\n' "$p" "$(ash dumpsys package "$p" | grep -m1 versionName | sed 's/.*=//')"
+  done
+}
+
+apk_uninstall() {
+  connect_panel || return
+  local pk sel
+  mapfile -t pk < <(ash pm list packages -3 | cut -d: -f2 | sort)
+  ((${#pk[@]})) || { warn "Сторонних приложений нет"; return; }
+  local i; for i in "${!pk[@]}"; do printf '  %2d) %s\n' $((i+1)) "${pk[$i]}"; done
+  sel=$(ask "Номер (или имя пакета)")
+  [[ "$sel" =~ ^[0-9]+$ ]] && (( sel>=1 && sel<=${#pk[@]} )) && sel=${pk[$((sel-1))]}
+  [[ -n "$sel" ]] || return
+  [[ "$sel" =~ $PA_PATTERN ]] && warn "Это Panel Assistant — удаляйте его через меню 2 → 1 (вернёт заводской лаунчер)."
+  confirm_word "Удалить $sel с панели (данные приложения тоже удалятся)?" || return
+  a uninstall "$sel" 2>&1 | grep -q Success && ok "Удалён $sel" || err "Не удалось удалить $sel"
+}
+
+menu_apk() {
+  echo "${B}8. Установка APK${N}"
+  echo "  1) Установить с ПК: файл .apk / .apks / .xapk / .apkm или папку с APK"
+  echo "  2) Установить из F-Droid: Termux + Termux:Boot (для моста, меню 7)"
+  echo "  3) Установить из F-Droid по имени пакета"
+  echo "  4) Удалить приложение"
+  echo "  5) Список установленных приложений"
+  echo "  0) Назад"
+  case "$(ask "Выбор" 1)" in
+    1) apk_install_files ;;
+    2) fdroid_install com.termux com.termux.boot && echo "Откройте на панели Termux и Termux:Boot по одному разу." ;;
+    3) local p; p=$(ask "Пакет(ы) через пробел, например com.termux.api"); [[ -n "$p" ]] && fdroid_install $p ;;
+    4) apk_uninstall ;;
+    5) apk_list ;;
+    *) return ;;
+  esac
+}
+
 main_menu() {
   load_conf
   while true; do
@@ -2115,10 +2246,11 @@ main_menu() {
     echo "  5) README по устройству"
     echo "  6) Zigbee → Home Assistant (ZHA или MQTT)"
     echo "  7) Мост реле / IO / ИК → Home Assistant (panel_bridge)"
+    echo "  8) Установка APK (файлы с ПК, F-Droid), удаление приложений"
     echo "  c) Сменить подключение      q) Выход"
     local c; read -r -p "Выбор: " c || { echo; exit 0; }   # Ctrl+D — выход
     case "$c" in
-      1) menu_backup ;; 2) menu_rollback ;; 3) menu_flash ;; 4) menu_diag ;; 5) menu_readme ;; 6) menu_zigbee ;; 7) menu_bridge ;;
+      1) menu_backup ;; 2) menu_rollback ;; 3) menu_flash ;; 4) menu_diag ;; 5) menu_readme ;; 6) menu_zigbee ;; 7) menu_bridge ;; 8) menu_apk ;;
       c|C) SERIAL=""; LINK=""; ROOT=""; connect_panel ;;
       q|Q|0) exit 0 ;;
       *) warn "Неизвестный пункт" ;;
@@ -2134,6 +2266,7 @@ case "${1:-}" in
   zigbee)   load_conf; zigbee_info ;;
   zha)      load_conf; menu_zigbee ;;
   bridge)   load_conf; menu_bridge ;;
+  apk)      load_conf; shift; if (($#)); then connect_panel && { APK_FLAGS=(-r); for f in "$@"; do apk_install_one "$f"; done; }; else menu_apk; fi ;;
   readme)   load_conf; menu_readme ;;
   -h|--help) awk 'NR>1 && /^set -uo/ {exit} NR>1' "$0" | sed 's/^# \{0,1\}//' ;;
   *)        main_menu ;;

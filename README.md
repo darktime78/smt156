@@ -296,7 +296,7 @@ The safest order: item 5 (backup and profile) → photograph the radio module ma
 | --- | --- |
 | Home Assistant | the **Mosquitto broker** add-on and the **MQTT** integration |
 | Home Assistant | a user for MQTT — the panel user from section 3.1 works (the HA broker accepts HA users) |
-| Panel | **Termux** and **Termux:Boot** from F-Droid (not Google Play): `com.termux`, `com.termux.boot`; open each once |
+| Panel | **Termux** and **Termux:Boot** from F-Droid (not Google Play): `com.termux`, `com.termux.boot` — installed by menu 8 → 2 or by item 7 → 1 itself; open each once |
 | PC | this whole repository — the script needs `bridge/panel_bridge.py` and `bridge/install-termux.sh` |
 
 **Install with the script — menu 7 → 1**
@@ -340,6 +340,7 @@ chmod +x smt156.sh smt156.ru.sh
 | 5. README | Copies this file to the work folder and creates `README-device.md` with your panel's data from the last diagnostics. |
 | 6. Zigbee → HA | Status; EFR32 bridge for ZHA (EZSP over TCP 6638, survives reboots, /system untouched); restore the stock gateway; MQTT mode instructions; module firmware and parameter backup, comparison with downloaded images, `.gbl` flashing, bridge speed (section 4.3). |
 | 7. panel_bridge bridge | Install the relay/IO/IR bridge in Termux on the panel, status and log, IR/climate access, removal (section 4.4). |
+| 8. APK installation | Files from the PC (.apk, .apks/.xapk/.apkm, folder), F-Droid (Termux etc.), removal, list (section 5.4). |
 
 ### 5.1. Network vs USB backup — how complete are they
 
@@ -390,6 +391,18 @@ python3 tools/i18n.py check     # lines without a translation
 python3 tools/i18n.py build     # regenerate smt156.sh
 bash -n smt156.sh
 ```
+
+### 5.4. Installing APKs — menu 8
+
+| Item | What it does |
+| --- | --- |
+| 8 → 1 | Installs from the PC a `.apk` file, a split app `.apks` / `.xapk` / `.apkm` (parts are installed together via `adb install-multiple`) or every APK in a folder; a folder with `base.apk` and `split_*.apk` counts as one app. Optionally grants all permissions at once (`-g`) |
+| 8 → 2 | Downloads Termux and Termux:Boot from f-droid.org and installs them (needed for the bridge, section 4.4) |
+| 8 → 3 | Downloads any packages from F-Droid by name (e.g. `com.termux.api`) and installs them |
+| 8 → 4 | Removes a third-party app (Panel Assistant — via menu 2 → 1) |
+| 8 → 5 | Lists third-party apps with versions |
+
+Without the menu: `./smt156.sh apk file1.apk folder/ bundle.apks`. The script explains install errors: a different signature (remove the old version), a downgrade (offers `-d`), a build for another CPU (the panel needs `arm64-v8a` or `armeabi-v7a`), a too-new Android version, missing parts of a split app. Files downloaded from F-Droid stay in `~/smt156/apk/`.
 
 ## 6. Safety
 

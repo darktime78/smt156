@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 2.7 — 2026-12-06
+- EN: Menu 8 — APK installation: files from the PC (.apk, split .apks/.xapk/.apkm via install-multiple, folders), optional -g, explained install errors and an offered downgrade; F-Droid downloads (Termux + Termux:Boot preset or any package; suggested version with fallbacks to other published builds); app removal and list. CLI: `smt156.sh apk <files…>`. Menu 7 offers to install missing Termux apps from F-Droid. README 5.4.
+- RU: Меню 8 — установка APK: файлы с ПК (.apk, разделённые .apks/.xapk/.apkm через install-multiple, папки), по желанию -g, понятные ошибки установки и предложение понизить версию; загрузка из F-Droid (готовый набор Termux + Termux:Boot или любой пакет; рекомендуемая версия с запасными вариантами); удаление и список приложений. Командная строка: `smt156.sh apk <файлы…>`. Меню 7 предлагает поставить недостающие приложения Termux из F-Droid. README 5.4.
+
 ## 2.6 — 2026-12-06
 - EN: Menu 7 — panel_bridge installer: checks Termux/Termux:Boot, asks the MQTT settings, writes panel_bridge.json, pushes the files, types the install command into Termux, waits for the start, checks MQTT status; status/log, IR/climate access (root, until reboot), removal. New bridge/install-termux.sh (Python + paho-mqtt, autostart via Termux:Boot with restart loop). panel_bridge.py v3: JSON config file, connect_async with reconnects. README 4.4.
 - RU: Меню 7 — установщик panel_bridge: проверка Termux/Termux:Boot, вопросы о настройках MQTT, запись panel_bridge.json, копирование файлов, набор команды установки в Termux, ожидание запуска, проверка статуса MQTT; состояние и лог, доступ к ИК/климату (root, до перезагрузки), удаление. Новый bridge/install-termux.sh (Python + paho-mqtt, автозапуск через Termux:Boot с перезапуском). panel_bridge.py v3: файл настроек JSON, connect_async с переподключением. README 4.4.
