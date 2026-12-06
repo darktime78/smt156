@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/python
-# panel_bridge.py v2 — MQTT bridge for the ELC SMT156 (rk3566_t), runs in Termux on the panel.
+# panel_bridge.py v3 — MQTT bridge for the ELC SMT156 (rk3566_t), runs in Termux on the panel.
 # Based on the vendor documentation (android13 Smart Home Interface Call):
 #   /dev/gpio_control: GPIO0 = IO-1, GPIO1 = IO-2, GPIO2 = relay 2 (IN2), GPIO3 = relay 1 (IN1)
 #   ioctl: write 0x40000000|value, read 0x80000000, argument — pointer to int gpio
@@ -22,6 +22,18 @@ ENABLE_CLIMATE = False       # True only if Panel Assistant does not provide tem
 TEMP_OFFSET = 0.0            # correction for case self-heating, °C
 POLL = 1.0                   # IO input polling, seconds
 # -----------------------------------------------------------------------------
+# The settings above can be overridden by a JSON file (written by smt156.sh, menu 7):
+#   ~/panel_bridge/panel_bridge.json, or the path in $PANEL_BRIDGE_CONFIG
+#   {"BROKER": "192.168.1.10", "USER": "panel", "PASSWORD": "...", "RELAYS": {"1": 3, "2": 2}, ...}
+_cfg = os.environ.get("PANEL_BRIDGE_CONFIG") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "panel_bridge.json")
+if os.path.exists(_cfg):
+    with open(_cfg) as _f:
+        for _k, _v in json.load(_f).items():
+            if _k in ("RELAYS", "IO_LINES") and isinstance(_v, dict):
+                _v = {int(a) if str(a).isdigit() else a: int(b) for a, b in _v.items()}
+            if _k.isupper() and _k in globals():
+                globals()[_k] = _v
+    print(f"config: {_cfg}")
 
 GPIO_DEV = "/dev/gpio_control"
 CMD_WRITE, CMD_READ = 0x40000000, 0x80000000
@@ -157,7 +169,8 @@ def main():
     client.will_set(AVAIL, "offline", retain=True)
     client.on_connect = on_connect
     client.on_message = on_message
-    client.connect(BROKER, PORT, keepalive=30)
+    client.reconnect_delay_set(min_delay=2, max_delay=60)
+    client.connect_async(BROKER, PORT, keepalive=30)   # retries until the broker is reachable (e.g. after boot)
     threading.Thread(target=input_loop, args=(client,), daemon=True).start()
     if IO_MODE == "input" and IO_LINES:
         threading.Thread(target=io_loop, args=(client,), daemon=True).start()

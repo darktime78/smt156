@@ -13,7 +13,7 @@ Sources: vendor documentation (`android13-Smart Home Interface Call.pdf`, the `s
 | `smt156.sh` | Service script, English version — generated from `smt156.ru.sh` |
 | `smt156.ru.sh` | The same script in Russian (source of truth) |
 | `tools/rkunpack.py` | Rockchip firmware unpacker (the same one embedded in the script) |
-| `bridge/panel_bridge.py` | MQTT bridge for Termux on the panel: relays, IO, IR, climate |
+| `bridge/panel_bridge.py`, `bridge/install-termux.sh` | MQTT bridge for Termux on the panel (relays, IO, IR, climate) and its installer — section 4.4 |
 | `i18n/smt156.en.tsv`, `tools/i18n.py` | Script translation: line catalog and the `smt156.sh` build |
 | `README.md`, `README.ru.md` | Documentation in English and Russian |
 
@@ -286,6 +286,39 @@ Disable the ZHA integration in HA before flashing, otherwise it will reconnect i
 
 The safest order: item 5 (backup and profile) → photograph the radio module marking → item 7 or 9 (comparison) → build an `ncp-uart-sw` for this module → an SWD dump if possible → item 6. To move the network to the new firmware, restore `zigbee-network-backup.json` (ZHA does this when migrating the radio).
 
+### 4.4. The `panel_bridge` bridge: relays, IO, IR remote and climate in Home Assistant
+
+`bridge/panel_bridge.py` runs in Termux on the panel and publishes the hardware over MQTT with Home Assistant discovery: switches «Rele 1/2», IO-1/IO-2 lines (dry-contact sensors or switches), IR remote codes and, optionally, temperature and humidity.
+
+**What you need beforehand**
+
+| Where | What |
+| --- | --- |
+| Home Assistant | the **Mosquitto broker** add-on and the **MQTT** integration |
+| Home Assistant | a user for MQTT — the panel user from section 3.1 works (the HA broker accepts HA users) |
+| Panel | **Termux** and **Termux:Boot** from F-Droid (not Google Play): `com.termux`, `com.termux.boot`; open each once |
+| PC | this whole repository — the script needs `bridge/panel_bridge.py` and `bridge/install-termux.sh` |
+
+**Install with the script — menu 7 → 1**
+
+1. The script checks that Termux and Termux:Boot are installed and asks for the broker address (Home Assistant IP — `.local` names often fail in Termux), the MQTT user and password, the panel id and name, the IO mode, and whether IR and climate are wanted.
+2. It writes the settings to `panel_bridge.json`, copies the files to `/sdcard/panel_bridge/`, gives Termux storage access and exempts Termux from battery optimisation.
+3. It opens Termux on the panel and types `bash /sdcard/panel_bridge/install-termux.sh` itself. The installer installs Python and `paho-mqtt`, puts the bridge into `~/panel_bridge/`, deletes the file with the password from shared storage, creates the autostart `~/.termux/boot/panel_bridge.sh` and starts the bridge (it restarts after 10 s if it exits).
+4. With root the script waits for the start and shows the log; with `mosquitto_sub` it checks `panel/<id>/status = online`.
+
+**Manually** (without the script): copy `panel_bridge.py`, `install-termux.sh` and your `panel_bridge.json` to `/sdcard/panel_bridge/`, run `termux-setup-storage` in Termux, then `bash /sdcard/panel_bridge/install-termux.sh`. Settings can also be set at the top of `panel_bridge.py`.
+
+```json
+{"BROKER": "192.168.1.10", "PORT": 1883, "USER": "panel", "PASSWORD": "…",
+ "NODE": "smt156_kitchen", "NAME": "SMT156 Kitchen",
+ "RELAYS": {"1": 3, "2": 2}, "IO_LINES": {"1": 0, "2": 1}, "IO_MODE": "input",
+ "ENABLE_IR": true, "ENABLE_CLIMATE": false}
+```
+
+**IR and climate.** The bridge needs read access to `/dev/input/eventN` of the IR receiver and the climate sensor. Without it relays and IO work, IR and climate do not. With root, menu 7 → 3 opens access, but only until the panel reboots. Enable temperature and humidity only if Panel Assistant does not provide them: two sources would conflict.
+
+**Check and remove:** menu 7 → 2 — process, autostart and the last log lines (`~/panel_bridge/panel_bridge.log`); menu 7 → 4 — remove the bridge, then delete the device in HA's MQTT integration.
+
 ## 5. The `smt156.sh` service script
 
 ```bash
@@ -305,6 +338,7 @@ chmod +x smt156.sh smt156.ru.sh
 | 3. Firmware + PA | File check (RKFW/RKAF/GPT), unpacking with the built-in Python unpacker (`~/smt156/tools/rkunpack.py`, no external tools needed), `ZX-SMT156` string check, partition table comparison; per-partition flashing without the bootloader or a full flash via `upgrade_tool uf`, or, without it, via `rkdeveloptool` (`ul` loader → `gpt` partition table → `wlx` all images); PA install. |
 | 4. Diagnostics | `summary.md` report + archive: firmware, root, network and MAC, partitions, apps, WebView, `/dev` nodes, temperature/humidity (with scale), IR, RS485, radio module processes and UART, open ports, Zigbee gateway EUI, OTBR. Installs the vendor test app `smt-demo.apk`, live `getevent` stream. |
 | 5. README | Copies this file to the work folder and creates `README-device.md` with your panel's data from the last diagnostics. |
+| 7. panel_bridge bridge | Install the relay/IO/IR bridge in Termux on the panel, status and log, IR/climate access, removal (section 4.4). |
 | 6. Zigbee → HA | Status; EFR32 bridge for ZHA (EZSP over TCP 6638, survives reboots, /system untouched); restore the stock gateway; MQTT mode instructions; module firmware and parameter backup, comparison with downloaded images, `.gbl` flashing, bridge speed (section 4.3). |
 
 ### 5.1. Network vs USB backup — how complete are they

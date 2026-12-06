@@ -744,3 +744,56 @@ echo "  6) Интеграция Panel Assistant в Home Assistant (Marketplace /
 [[ -z "${HA_VER:-}" ]] && echo "Home Assistant 2026.11 и новее: найдите «Panel Assistant» в Marketplace и скачайте. Более старые версии — через HACS:"	[[ -z "${HA_VER:-}" ]] && echo "Home Assistant 2026.11 and newer: find «Panel Assistant» in the Marketplace and download it. Older versions — through HACS:"
 Вход — под отдельным пользователем HA без прав администратора, только локальный вход	Sign in as a separate HA user without administrator rights, local login only
 (Настройки → Люди → «Добавить человека»; подробнее — README, раздел 3.1).	(Settings → People → «Add person»; details — README, section 3.1).
+#   7) Мост реле/IO/ИК → Home Assistant — panel_bridge в Termux на панели (MQTT)	#   7) Relay/IO/IR bridge → Home Assistant — panel_bridge in Termux on the panel (MQTT)
+#  7. МОСТ РЕЛЕ / IO / ИК → HOME ASSISTANT (panel_bridge в Termux, MQTT)	#  7. RELAY / IO / IR BRIDGE → HOME ASSISTANT (panel_bridge in Termux, MQTT)
+bridge_src() { # найти файлы моста рядом со скриптом	bridge_src() { # find the bridge files next to the script
+bridge_input_devs() { # eventN для ИК-приёмника и датчика климата	bridge_input_devs() { # eventN of the IR receiver and the climate sensor
+bridge_input_access() { # открыть /dev/input/eventN для ИК/климата (до перезагрузки, нужен root)	bridge_input_access() { # open /dev/input/eventN for IR/climate (until reboot, needs root)
+((${#closed[@]})) || { ok "ИК-приёмник и датчик климата доступны для чтения"; return 0; }	((${#closed[@]})) || { ok "The IR receiver and the climate sensor are readable"; return 0; }
+warn "Нет доступа на чтение к /dev/input/{${closed[*]}}: без этого мост не увидит ИК-пульт и климат."	warn "No read access to /dev/input/{${closed[*]}}: without it the bridge will not see the IR remote and climate."
+[[ "$ROOT" != none ]] || { echo "  Root нет — ИК и климат через мост работать не будут (реле и IO — будут)."; return 0; }	[[ "$ROOT" != none ]] || { echo "  No root — IR and climate will not work through the bridge (relays and IO will)."; return 0; }
+if yes_no "Открыть доступ сейчас (chmod 644 через root; после перезагрузки панели — повторить: меню 7 → 3)?"; then	if yes_no "Open access now (chmod 644 via root; after a panel reboot — repeat: menu 7 → 3)?"; then
+for e in "${closed[@]}"; do rsh "chmod 644 /dev/input/$e"; done; ok "Доступ открыт до перезагрузки"	for e in "${closed[@]}"; do rsh "chmod 644 /dev/input/$e"; done; ok "Access open until reboot"
+say "Установка моста panel_bridge (реле, IO, ИК → MQTT → Home Assistant)"	say "Installing the panel_bridge bridge (relays, IO, IR → MQTT → Home Assistant)"
+local src; src=$(bridge_src) || { err "Нет bridge/panel_bridge.py и bridge/install-termux.sh рядом со скриптом — скачайте репозиторий целиком."; return 1; }	local src; src=$(bridge_src) || { err "No bridge/panel_bridge.py and bridge/install-termux.sh next to the script — download the whole repository."; return 1; }
+Что нужно заранее:	What you need beforehand:
+• в Home Assistant — дополнение Mosquitto broker и интеграция MQTT;	• in Home Assistant — the Mosquitto broker add-on and the MQTT integration;
+• пользователь для MQTT (можно пользователь панели из README 3.1 — брокер HA принимает пользователей HA);	• a user for MQTT (the panel user from README 3.1 works — the HA broker accepts HA users);
+• на панели — Termux и Termux:Boot из F-Droid (не из Google Play), Termux открыть один раз.	• on the panel — Termux and Termux:Boot from F-Droid (not Google Play), Termux opened once.
+err "На панели нет: ${miss[*]}"	err "Missing on the panel: ${miss[*]}"
+echo "  Установите из F-Droid: https://f-droid.org/packages/com.termux/ и https://f-droid.org/packages/com.termux.boot/"	echo "  Install from F-Droid: https://f-droid.org/packages/com.termux/ and https://f-droid.org/packages/com.termux.boot/"
+echo "  (или скачайте APK на ПК и: adb install <файл.apk>), откройте Termux и Termux:Boot по одному разу, повторите пункт."	echo "  (or download the APKs on the PC and: adb install <file.apk>), open Termux and Termux:Boot once each, repeat this item."
+warn "Termux ещё не инициализирован: откройте его на панели и дождитесь приглашения «~ \$», затем нажмите Enter здесь."	warn "Termux is not initialised yet: open it on the panel and wait for the «~ \$» prompt, then press Enter here."
+broker=$(ask "Адрес MQTT-брокера (IP Home Assistant; .local на панели может не работать)" "$broker")	broker=$(ask "MQTT broker address (Home Assistant IP; .local may not work on the panel)" "$broker")
+user=$(ask "MQTT: пользователь" "panel")	user=$(ask "MQTT: user" "panel")
+read -r -s -p "MQTT: пароль: " pass; echo	read -r -s -p "MQTT: password: " pass; echo
+node=$(ask "Идентификатор панели (латиница, без пробелов)" "smt156_${PANEL_IP##*.}")	node=$(ask "Panel identifier (Latin letters, no spaces)" "smt156_${PANEL_IP##*.}")
+name=$(ask "Имя устройства в HA" "SMT156 ${node#smt156_}")	name=$(ask "Device name in HA" "SMT156 ${node#smt156_}")
+iomode=$(ask "Линии IO-1/IO-2: input — датчик (сухой контакт), output — выключатель" "input")	iomode=$(ask "IO-1/IO-2 lines: input — sensor (dry contact), output — switch" "input")
+yes_no "Передавать коды ИК-пульта в HA?" && ir=true || ir=false	yes_no "Send IR remote codes to HA?" && ir=true || ir=false
+yes_no "Передавать температуру и влажность (только если Panel Assistant их не даёт)?" && clim=true || clim=false	yes_no "Send temperature and humidity (only if Panel Assistant does not provide them)?" && clim=true || clim=false
+&& ok "Файлы скопированы в /sdcard/panel_bridge/" || { rm -rf "$tmp"; err "adb push не удался"; return 1; }	&& ok "Files copied to /sdcard/panel_bridge/" || { rm -rf "$tmp"; err "adb push failed"; return 1; }
+ash dumpsys deviceidle whitelist +com.termux >/dev/null 2>&1        # не усыплять Termux	ash dumpsys deviceidle whitelist +com.termux >/dev/null 2>&1        # do not let Termux sleep
+say "Запускаю установку в Termux на панели"	say "Starting the installation in Termux on the panel"
+ash input keyevent 224 >/dev/null 2>&1                              # разбудить экран	ash input keyevent 224 >/dev/null 2>&1                              # wake the screen
+echo "  На экране панели идёт установка (Python, paho-mqtt) — 2–5 минут. Если команда не напечаталась,"	echo "  The installation is running on the panel screen (Python, paho-mqtt) — 2–5 minutes. If the command was not typed,"
+echo "  наберите в Termux вручную: bash /sdcard/panel_bridge/install-termux.sh"	echo "  type it in Termux manually: bash /sdcard/panel_bridge/install-termux.sh"
+(( i % 6 == 0 )) && echo "  …жду запуска моста ($((i*5)) с)"	(( i % 6 == 0 )) && echo "  …waiting for the bridge to start ($((i*5)) s)"
+if have mosquitto_sub && yes_no "Проверить, что мост на связи с брокером (mosquitto_sub, 20 с)?"; then	if have mosquitto_sub && yes_no "Check that the bridge is connected to the broker (mosquitto_sub, 20 s)?"; then
+[[ "$st" == online ]] && ok "Мост на связи: panel/$node/status = online" || warn "Статус не получен — смотрите лог (меню 7 → 2)."	[[ "$st" == online ]] && ok "The bridge is connected: panel/$node/status = online" || warn "No status received — see the log (menu 7 → 2)."
+В Home Assistant: Настройки → Устройства и службы → MQTT → устройство «$name»:	In Home Assistant: Settings → Devices & services → MQTT → device «$name»:
+переключатели «Rele 1/2»$([[ "$iomode" == output ]] && echo ", «IO-1/2»" || echo ", датчики «IO-1/2»")$([[ "$ir" == true ]] && echo ", датчик «IR kod»")$([[ "$clim" == true ]] && echo ", температура и влажность").	switches «Rele 1/2»$([[ "$iomode" == output ]] && echo ", «IO-1/2»" || echo ", sensors «IO-1/2»")$([[ "$ir" == true ]] && echo ", sensor «IR kod»")$([[ "$clim" == true ]] && echo ", temperature and humidity").
+Мост стартует сам после перезагрузки панели (Termux:Boot). Проверьте, какое реле щёлкает, и подпишите клеммы.	The bridge starts by itself after a panel reboot (Termux:Boot). Check which relay clicks and label the terminals.
+[[ "$ROOT" != none ]] || { warn "Без root лог Termux не прочитать: откройте Termux → cat ~/panel_bridge/panel_bridge.log"; return; }	[[ "$ROOT" != none ]] || { warn "Without root the Termux log cannot be read: open Termux → cat ~/panel_bridge/panel_bridge.log"; return; }
+echo "Процесс: $(ash 'ps -A -o PID,ARGS' | grep '[p]anel_bridge.py' | sed 's/^ *//' | head -2 | tr '\n' ';')"	echo "Process: $(ash 'ps -A -o PID,ARGS' | grep '[p]anel_bridge.py' | sed 's/^ *//' | head -2 | tr '\n' ';')"
+echo "Автозапуск: $(rsh "ls $TERMUX_HOME/.termux/boot/panel_bridge.sh 2>/dev/null" | grep -q boot && echo есть || echo нет)"	echo "Autostart: $(rsh "ls $TERMUX_HOME/.termux/boot/panel_bridge.sh 2>/dev/null" | grep -q boot && echo yes || echo no)"
+echo "Лог:"; rsh "tail -n 20 $TERMUX_HOME/panel_bridge/panel_bridge.log 2>/dev/null" | sed 's/^/    /'	echo "Log:"; rsh "tail -n 20 $TERMUX_HOME/panel_bridge/panel_bridge.log 2>/dev/null" | sed 's/^/    /'
+confirm_word "Удалить мост panel_bridge с панели (сущности в HA станут недоступны)?" || return	confirm_word "Remove the panel_bridge bridge from the panel (its HA entities will become unavailable)?" || return
+ok "Мост удалён. В HA удалите устройство в интеграции MQTT."	ok "Bridge removed. In HA, delete the device in the MQTT integration."
+echo "В Termux выполните: pkill -f panel_bridge.py; rm -rf ~/panel_bridge ~/.termux/boot/panel_bridge.sh"	echo "In Termux run: pkill -f panel_bridge.py; rm -rf ~/panel_bridge ~/.termux/boot/panel_bridge.sh"
+echo "${B}7. Мост реле / IO / ИК → Home Assistant (panel_bridge, MQTT)${N}"	echo "${B}7. Relay / IO / IR bridge → Home Assistant (panel_bridge, MQTT)${N}"
+echo "  1) Установить или обновить"	echo "  1) Install or update"
+echo "  2) Состояние и лог"	echo "  2) Status and log"
+echo "  3) Открыть доступ к ИК-приёмнику и датчику климата (после каждой перезагрузки, нужен root)"	echo "  3) Open access to the IR receiver and climate sensor (after every reboot, needs root)"
+echo "  4) Удалить"	echo "  4) Remove"
+echo "  7) Мост реле / IO / ИК → Home Assistant (panel_bridge)"	echo "  7) Relay / IO / IR bridge → Home Assistant (panel_bridge)"

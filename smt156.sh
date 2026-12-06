@@ -9,6 +9,7 @@
 #   4) SMT156 diagnostics   — collect everything needed for further setup (./smt156.sh zigbee — Zigbee gateway)
 #   5) Device README
 #   6) Zigbee → Home Assistant — EFR32 bridge for ZHA (EZSP over TCP), MQTT mode, module firmware
+#   7) Relay/IO/IR bridge → Home Assistant — panel_bridge in Termux on the panel (MQTT)
 #
 #  Dependencies: sudo pacman -S --needed android-tools android-udev gptfdisk zstd pv mosquitto curl python-pipx
 #                pipx install universal-silabs-flasher  (Zigbee module firmware, menu 6)
@@ -18,7 +19,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="2.5"
+VERSION="2.6"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -1951,6 +1952,157 @@ menu_readme() {
 }
 
 # =============================================================================
+# =============================================================================
+#  7. RELAY / IO / IR BRIDGE → HOME ASSISTANT (panel_bridge in Termux, MQTT)
+# =============================================================================
+TERMUX_HOME=/data/data/com.termux/files/home
+
+bridge_src() { # find the bridge files next to the script
+  local d
+  for d in "$SCRIPT_DIR/bridge" "$SCRIPT_DIR" "$WORKDIR/bridge"; do
+    [[ -f "$d/panel_bridge.py" && -f "$d/install-termux.sh" ]] && { echo "$d"; return 0; }
+  done
+  return 1
+}
+
+bridge_input_devs() { # eventN of the IR receiver and the climate sensor
+  ash cat /proc/bus/input/devices | awk '/^N: Name=/{n=tolower($0)} /^H: Handlers=/{ if (n ~ /pwm|sun-ths|sun-hum/ && match($0,/event[0-9]+/)) print substr($0,RSTART,RLENGTH) }' | sort -u
+}
+
+bridge_input_access() { # open /dev/input/eventN for IR/climate (until reboot, needs root)
+  local e perm closed=()
+  for e in $(bridge_input_devs); do
+    perm=$(ash ls -l "/dev/input/$e" | awk '{print $1}')
+    [[ "${perm:7:1}" == r ]] || closed+=("$e")
+  done
+  ((${#closed[@]})) || { ok "The IR receiver and the climate sensor are readable"; return 0; }
+  warn "No read access to /dev/input/{${closed[*]}}: without it the bridge will not see the IR remote and climate."
+  [[ "$ROOT" != none ]] || { echo "  No root — IR and climate will not work through the bridge (relays and IO will)."; return 0; }
+  if yes_no "Open access now (chmod 644 via root; after a panel reboot — repeat: menu 7 → 3)?"; then
+    for e in "${closed[@]}"; do rsh "chmod 644 /dev/input/$e"; done; ok "Access open until reboot"
+  fi
+}
+
+bridge_install() {
+  say "Installing the panel_bridge bridge (relays, IO, IR → MQTT → Home Assistant)"
+  local src; src=$(bridge_src) || { err "No bridge/panel_bridge.py and bridge/install-termux.sh next to the script — download the whole repository."; return 1; }
+  cat <<EOF
+What you need beforehand:
+  • in Home Assistant — the Mosquitto broker add-on and the MQTT integration;
+  • a user for MQTT (the panel user from README 3.1 works — the HA broker accepts HA users);
+  • on the panel — Termux and Termux:Boot from F-Droid (not Google Play), Termux opened once.
+EOF
+  connect_panel || return
+  detect_root
+  local p miss=()
+  for p in com.termux com.termux.boot; do ash pm list packages "$p" | grep -qx "package:$p" || miss+=("$p"); done
+  if ((${#miss[@]})); then
+    err "Missing on the panel: ${miss[*]}"
+    echo "  Install from F-Droid: https://f-droid.org/packages/com.termux/ and https://f-droid.org/packages/com.termux.boot/"
+    echo "  (or download the APKs on the PC and: adb install <file.apk>), open Termux and Termux:Boot once each, repeat this item."
+    return 1
+  fi
+  if [[ "$ROOT" != none ]] && [[ -z "$(rsh "ls /data/data/com.termux/files/usr/bin/bash 2>/dev/null")" ]]; then
+    warn "Termux is not initialised yet: open it on the panel and wait for the «~ \$» prompt, then press Enter here."
+    ash am start -n com.termux/.app.TermuxActivity >/dev/null 2>&1; pause
+  fi
+
+  local broker host user pass node name ir clim iomode
+  host=$(sed -E 's#^https?://##; s#[:/].*##' <<<"$HA_URL")
+  broker=$(getent hosts "$host" 2>/dev/null | awk '{print $1; exit}'); broker=${broker:-$host}
+  broker=$(ask "MQTT broker address (Home Assistant IP; .local may not work on the panel)" "$broker")
+  user=$(ask "MQTT: user" "panel")
+  read -r -s -p "MQTT: password: " pass; echo
+  node=$(ask "Panel identifier (Latin letters, no spaces)" "smt156_${PANEL_IP##*.}")
+  node=$(tr -cd 'A-Za-z0-9_-' <<<"$node"); node=${node:-smt156}
+  name=$(ask "Device name in HA" "SMT156 ${node#smt156_}")
+  iomode=$(ask "IO-1/IO-2 lines: input — sensor (dry contact), output — switch" "input")
+  yes_no "Send IR remote codes to HA?" && ir=true || ir=false
+  yes_no "Send temperature and humidity (only if Panel Assistant does not provide them)?" && clim=true || clim=false
+
+  local tmp; tmp=$(mktemp -d)
+  python3 -I - "$tmp/panel_bridge.json" "$broker" "$user" "$pass" "$node" "$name" "$iomode" "$ir" "$clim" <<'PYJ'
+import json, sys
+out, broker, user, pw, node, name, iomode, ir, clim = sys.argv[1:]
+json.dump({"BROKER": broker, "PORT": 1883, "USER": user, "PASSWORD": pw, "NODE": node, "NAME": name,
+           "RELAYS": {"1": 3, "2": 2}, "IO_LINES": {"1": 0, "2": 1}, "IO_MODE": iomode,
+           "ENABLE_IR": ir == "true", "ENABLE_CLIMATE": clim == "true"}, open(out, "w"), ensure_ascii=False, indent=1)
+PYJ
+  a shell mkdir -p /sdcard/panel_bridge >/dev/null
+  a push "$src/panel_bridge.py" "$src/install-termux.sh" "$tmp/panel_bridge.json" /sdcard/panel_bridge/ >/dev/null \
+    && ok "Files copied to /sdcard/panel_bridge/" || { rm -rf "$tmp"; err "adb push failed"; return 1; }
+  rm -rf "$tmp"
+  ash pm grant com.termux android.permission.READ_EXTERNAL_STORAGE  >/dev/null 2>&1
+  ash pm grant com.termux android.permission.WRITE_EXTERNAL_STORAGE >/dev/null 2>&1
+  ash dumpsys deviceidle whitelist +com.termux >/dev/null 2>&1        # do not let Termux sleep
+  ash dumpsys deviceidle whitelist +com.termux.boot >/dev/null 2>&1
+  [[ "$ir" == true || "$clim" == true ]] && bridge_input_access
+
+  say "Starting the installation in Termux on the panel"
+  ash input keyevent 224 >/dev/null 2>&1                              # wake the screen
+  ash am start -n com.termux/.app.TermuxActivity >/dev/null 2>&1; sleep 4
+  ash input text 'bash%s/sdcard/panel_bridge/install-termux.sh'; ash input keyevent 66
+  echo "  The installation is running on the panel screen (Python, paho-mqtt) — 2–5 minutes. If the command was not typed,"
+  echo "  type it in Termux manually: bash /sdcard/panel_bridge/install-termux.sh"
+  if [[ "$ROOT" != none ]]; then
+    local i
+    for i in $(seq 1 60); do
+      rsh "grep -q '^config:' $TERMUX_HOME/panel_bridge/panel_bridge.log 2>/dev/null && echo y" | grep -q y && break
+      (( i % 6 == 0 )) && echo "  …waiting for the bridge to start ($((i*5)) s)"
+      sleep 5
+    done
+    rsh "tail -n 5 $TERMUX_HOME/panel_bridge/panel_bridge.log 2>/dev/null" | sed 's/^/    /'
+  else pause; fi
+  if have mosquitto_sub && yes_no "Check that the bridge is connected to the broker (mosquitto_sub, 20 s)?"; then
+    local st; st=$(timeout 20 mosquitto_sub -h "$broker" -u "$user" -P "$pass" -t "panel/$node/status" -C 1 2>/dev/null)
+    [[ "$st" == online ]] && ok "The bridge is connected: panel/$node/status = online" || warn "No status received — see the log (menu 7 → 2)."
+  fi
+  cat <<EOF
+
+In Home Assistant: Settings → Devices & services → MQTT → device «$name»:
+  switches «Rele 1/2»$([[ "$iomode" == output ]] && echo ", «IO-1/2»" || echo ", sensors «IO-1/2»")$([[ "$ir" == true ]] && echo ", sensor «IR kod»")$([[ "$clim" == true ]] && echo ", temperature and humidity").
+The bridge starts by itself after a panel reboot (Termux:Boot). Check which relay clicks and label the terminals.
+EOF
+}
+
+bridge_status() {
+  connect_panel || return
+  detect_root
+  [[ "$ROOT" != none ]] || { warn "Without root the Termux log cannot be read: open Termux → cat ~/panel_bridge/panel_bridge.log"; return; }
+  echo "Process: $(ash 'ps -A -o PID,ARGS' | grep '[p]anel_bridge.py' | sed 's/^ *//' | head -2 | tr '\n' ';')"
+  echo "Autostart: $(rsh "ls $TERMUX_HOME/.termux/boot/panel_bridge.sh 2>/dev/null" | grep -q boot && echo yes || echo no)"
+  echo "Log:"; rsh "tail -n 20 $TERMUX_HOME/panel_bridge/panel_bridge.log 2>/dev/null" | sed 's/^/    /'
+}
+
+bridge_remove() {
+  connect_panel || return
+  detect_root
+  confirm_word "Remove the panel_bridge bridge from the panel (its HA entities will become unavailable)?" || return
+  if [[ "$ROOT" != none ]]; then
+    rsh "pkill -f panel_bridge.py; rm -rf $TERMUX_HOME/panel_bridge $TERMUX_HOME/.termux/boot/panel_bridge.sh"
+    ok "Bridge removed. In HA, delete the device in the MQTT integration."
+  else
+    echo "In Termux run: pkill -f panel_bridge.py; rm -rf ~/panel_bridge ~/.termux/boot/panel_bridge.sh"
+  fi
+  a shell rm -rf /sdcard/panel_bridge >/dev/null 2>&1
+}
+
+menu_bridge() {
+  echo "${B}7. Relay / IO / IR bridge → Home Assistant (panel_bridge, MQTT)${N}"
+  echo "  1) Install or update"
+  echo "  2) Status and log"
+  echo "  3) Open access to the IR receiver and climate sensor (after every reboot, needs root)"
+  echo "  4) Remove"
+  echo "  0) Back"
+  case "$(ask "Choice" 1)" in
+    1) bridge_install ;;
+    2) bridge_status ;;
+    3) connect_panel && { detect_root; bridge_input_access; } ;;
+    4) bridge_remove ;;
+    *) return ;;
+  esac
+}
+
 main_menu() {
   load_conf
   while true; do
@@ -1962,10 +2114,11 @@ main_menu() {
     echo "  4) SMT156 diagnostics"
     echo "  5) Device README"
     echo "  6) Zigbee → Home Assistant (ZHA or MQTT)"
+    echo "  7) Relay / IO / IR bridge → Home Assistant (panel_bridge)"
     echo "  c) Change connection      q) Quit"
     local c; read -r -p "Choice: " c || { echo; exit 0; }   # Ctrl+D — quit
     case "$c" in
-      1) menu_backup ;; 2) menu_rollback ;; 3) menu_flash ;; 4) menu_diag ;; 5) menu_readme ;; 6) menu_zigbee ;;
+      1) menu_backup ;; 2) menu_rollback ;; 3) menu_flash ;; 4) menu_diag ;; 5) menu_readme ;; 6) menu_zigbee ;; 7) menu_bridge ;;
       c|C) SERIAL=""; LINK=""; ROOT=""; connect_panel ;;
       q|Q|0) exit 0 ;;
       *) warn "Unknown item" ;;
@@ -1980,6 +2133,7 @@ case "${1:-}" in
   diag)     load_conf; diagnostics ;;
   zigbee)   load_conf; zigbee_info ;;
   zha)      load_conf; menu_zigbee ;;
+  bridge)   load_conf; menu_bridge ;;
   readme)   load_conf; menu_readme ;;
   -h|--help) awk 'NR>1 && /^set -uo/ {exit} NR>1' "$0" | sed 's/^# \{0,1\}//' ;;
   *)        main_menu ;;

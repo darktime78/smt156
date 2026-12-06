@@ -9,6 +9,7 @@
 #   4) Диагностика SMT156   — сбор всего, что нужно для дальнейшей настройки (./smt156.sh zigbee — шлюз Zigbee)
 #   5) README по устройству
 #   6) Zigbee → Home Assistant — мост EFR32 для ZHA (EZSP по TCP), режим MQTT, прошивка модуля
+#   7) Мост реле/IO/ИК → Home Assistant — panel_bridge в Termux на панели (MQTT)
 #
 #  Зависимости:  sudo pacman -S --needed android-tools android-udev gptfdisk zstd pv mosquitto curl python-pipx
 #                pipx install universal-silabs-flasher  (прошивка Zigbee-модуля, меню 6)
@@ -18,7 +19,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="2.5"
+VERSION="2.6"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- язык интерфейса: --lang ru|en, SMT156_LANG или локаль системы ($LANG)
 THIS_LANG=ru
@@ -1951,6 +1952,157 @@ menu_readme() {
 }
 
 # =============================================================================
+# =============================================================================
+#  7. МОСТ РЕЛЕ / IO / ИК → HOME ASSISTANT (panel_bridge в Termux, MQTT)
+# =============================================================================
+TERMUX_HOME=/data/data/com.termux/files/home
+
+bridge_src() { # найти файлы моста рядом со скриптом
+  local d
+  for d in "$SCRIPT_DIR/bridge" "$SCRIPT_DIR" "$WORKDIR/bridge"; do
+    [[ -f "$d/panel_bridge.py" && -f "$d/install-termux.sh" ]] && { echo "$d"; return 0; }
+  done
+  return 1
+}
+
+bridge_input_devs() { # eventN для ИК-приёмника и датчика климата
+  ash cat /proc/bus/input/devices | awk '/^N: Name=/{n=tolower($0)} /^H: Handlers=/{ if (n ~ /pwm|sun-ths|sun-hum/ && match($0,/event[0-9]+/)) print substr($0,RSTART,RLENGTH) }' | sort -u
+}
+
+bridge_input_access() { # открыть /dev/input/eventN для ИК/климата (до перезагрузки, нужен root)
+  local e perm closed=()
+  for e in $(bridge_input_devs); do
+    perm=$(ash ls -l "/dev/input/$e" | awk '{print $1}')
+    [[ "${perm:7:1}" == r ]] || closed+=("$e")
+  done
+  ((${#closed[@]})) || { ok "ИК-приёмник и датчик климата доступны для чтения"; return 0; }
+  warn "Нет доступа на чтение к /dev/input/{${closed[*]}}: без этого мост не увидит ИК-пульт и климат."
+  [[ "$ROOT" != none ]] || { echo "  Root нет — ИК и климат через мост работать не будут (реле и IO — будут)."; return 0; }
+  if yes_no "Открыть доступ сейчас (chmod 644 через root; после перезагрузки панели — повторить: меню 7 → 3)?"; then
+    for e in "${closed[@]}"; do rsh "chmod 644 /dev/input/$e"; done; ok "Доступ открыт до перезагрузки"
+  fi
+}
+
+bridge_install() {
+  say "Установка моста panel_bridge (реле, IO, ИК → MQTT → Home Assistant)"
+  local src; src=$(bridge_src) || { err "Нет bridge/panel_bridge.py и bridge/install-termux.sh рядом со скриптом — скачайте репозиторий целиком."; return 1; }
+  cat <<EOF
+Что нужно заранее:
+  • в Home Assistant — дополнение Mosquitto broker и интеграция MQTT;
+  • пользователь для MQTT (можно пользователь панели из README 3.1 — брокер HA принимает пользователей HA);
+  • на панели — Termux и Termux:Boot из F-Droid (не из Google Play), Termux открыть один раз.
+EOF
+  connect_panel || return
+  detect_root
+  local p miss=()
+  for p in com.termux com.termux.boot; do ash pm list packages "$p" | grep -qx "package:$p" || miss+=("$p"); done
+  if ((${#miss[@]})); then
+    err "На панели нет: ${miss[*]}"
+    echo "  Установите из F-Droid: https://f-droid.org/packages/com.termux/ и https://f-droid.org/packages/com.termux.boot/"
+    echo "  (или скачайте APK на ПК и: adb install <файл.apk>), откройте Termux и Termux:Boot по одному разу, повторите пункт."
+    return 1
+  fi
+  if [[ "$ROOT" != none ]] && [[ -z "$(rsh "ls /data/data/com.termux/files/usr/bin/bash 2>/dev/null")" ]]; then
+    warn "Termux ещё не инициализирован: откройте его на панели и дождитесь приглашения «~ \$», затем нажмите Enter здесь."
+    ash am start -n com.termux/.app.TermuxActivity >/dev/null 2>&1; pause
+  fi
+
+  local broker host user pass node name ir clim iomode
+  host=$(sed -E 's#^https?://##; s#[:/].*##' <<<"$HA_URL")
+  broker=$(getent hosts "$host" 2>/dev/null | awk '{print $1; exit}'); broker=${broker:-$host}
+  broker=$(ask "Адрес MQTT-брокера (IP Home Assistant; .local на панели может не работать)" "$broker")
+  user=$(ask "MQTT: пользователь" "panel")
+  read -r -s -p "MQTT: пароль: " pass; echo
+  node=$(ask "Идентификатор панели (латиница, без пробелов)" "smt156_${PANEL_IP##*.}")
+  node=$(tr -cd 'A-Za-z0-9_-' <<<"$node"); node=${node:-smt156}
+  name=$(ask "Имя устройства в HA" "SMT156 ${node#smt156_}")
+  iomode=$(ask "Линии IO-1/IO-2: input — датчик (сухой контакт), output — выключатель" "input")
+  yes_no "Передавать коды ИК-пульта в HA?" && ir=true || ir=false
+  yes_no "Передавать температуру и влажность (только если Panel Assistant их не даёт)?" && clim=true || clim=false
+
+  local tmp; tmp=$(mktemp -d)
+  python3 -I - "$tmp/panel_bridge.json" "$broker" "$user" "$pass" "$node" "$name" "$iomode" "$ir" "$clim" <<'PYJ'
+import json, sys
+out, broker, user, pw, node, name, iomode, ir, clim = sys.argv[1:]
+json.dump({"BROKER": broker, "PORT": 1883, "USER": user, "PASSWORD": pw, "NODE": node, "NAME": name,
+           "RELAYS": {"1": 3, "2": 2}, "IO_LINES": {"1": 0, "2": 1}, "IO_MODE": iomode,
+           "ENABLE_IR": ir == "true", "ENABLE_CLIMATE": clim == "true"}, open(out, "w"), ensure_ascii=False, indent=1)
+PYJ
+  a shell mkdir -p /sdcard/panel_bridge >/dev/null
+  a push "$src/panel_bridge.py" "$src/install-termux.sh" "$tmp/panel_bridge.json" /sdcard/panel_bridge/ >/dev/null \
+    && ok "Файлы скопированы в /sdcard/panel_bridge/" || { rm -rf "$tmp"; err "adb push не удался"; return 1; }
+  rm -rf "$tmp"
+  ash pm grant com.termux android.permission.READ_EXTERNAL_STORAGE  >/dev/null 2>&1
+  ash pm grant com.termux android.permission.WRITE_EXTERNAL_STORAGE >/dev/null 2>&1
+  ash dumpsys deviceidle whitelist +com.termux >/dev/null 2>&1        # не усыплять Termux
+  ash dumpsys deviceidle whitelist +com.termux.boot >/dev/null 2>&1
+  [[ "$ir" == true || "$clim" == true ]] && bridge_input_access
+
+  say "Запускаю установку в Termux на панели"
+  ash input keyevent 224 >/dev/null 2>&1                              # разбудить экран
+  ash am start -n com.termux/.app.TermuxActivity >/dev/null 2>&1; sleep 4
+  ash input text 'bash%s/sdcard/panel_bridge/install-termux.sh'; ash input keyevent 66
+  echo "  На экране панели идёт установка (Python, paho-mqtt) — 2–5 минут. Если команда не напечаталась,"
+  echo "  наберите в Termux вручную: bash /sdcard/panel_bridge/install-termux.sh"
+  if [[ "$ROOT" != none ]]; then
+    local i
+    for i in $(seq 1 60); do
+      rsh "grep -q '^config:' $TERMUX_HOME/panel_bridge/panel_bridge.log 2>/dev/null && echo y" | grep -q y && break
+      (( i % 6 == 0 )) && echo "  …жду запуска моста ($((i*5)) с)"
+      sleep 5
+    done
+    rsh "tail -n 5 $TERMUX_HOME/panel_bridge/panel_bridge.log 2>/dev/null" | sed 's/^/    /'
+  else pause; fi
+  if have mosquitto_sub && yes_no "Проверить, что мост на связи с брокером (mosquitto_sub, 20 с)?"; then
+    local st; st=$(timeout 20 mosquitto_sub -h "$broker" -u "$user" -P "$pass" -t "panel/$node/status" -C 1 2>/dev/null)
+    [[ "$st" == online ]] && ok "Мост на связи: panel/$node/status = online" || warn "Статус не получен — смотрите лог (меню 7 → 2)."
+  fi
+  cat <<EOF
+
+В Home Assistant: Настройки → Устройства и службы → MQTT → устройство «$name»:
+  переключатели «Rele 1/2»$([[ "$iomode" == output ]] && echo ", «IO-1/2»" || echo ", датчики «IO-1/2»")$([[ "$ir" == true ]] && echo ", датчик «IR kod»")$([[ "$clim" == true ]] && echo ", температура и влажность").
+Мост стартует сам после перезагрузки панели (Termux:Boot). Проверьте, какое реле щёлкает, и подпишите клеммы.
+EOF
+}
+
+bridge_status() {
+  connect_panel || return
+  detect_root
+  [[ "$ROOT" != none ]] || { warn "Без root лог Termux не прочитать: откройте Termux → cat ~/panel_bridge/panel_bridge.log"; return; }
+  echo "Процесс: $(ash 'ps -A -o PID,ARGS' | grep '[p]anel_bridge.py' | sed 's/^ *//' | head -2 | tr '\n' ';')"
+  echo "Автозапуск: $(rsh "ls $TERMUX_HOME/.termux/boot/panel_bridge.sh 2>/dev/null" | grep -q boot && echo есть || echo нет)"
+  echo "Лог:"; rsh "tail -n 20 $TERMUX_HOME/panel_bridge/panel_bridge.log 2>/dev/null" | sed 's/^/    /'
+}
+
+bridge_remove() {
+  connect_panel || return
+  detect_root
+  confirm_word "Удалить мост panel_bridge с панели (сущности в HA станут недоступны)?" || return
+  if [[ "$ROOT" != none ]]; then
+    rsh "pkill -f panel_bridge.py; rm -rf $TERMUX_HOME/panel_bridge $TERMUX_HOME/.termux/boot/panel_bridge.sh"
+    ok "Мост удалён. В HA удалите устройство в интеграции MQTT."
+  else
+    echo "В Termux выполните: pkill -f panel_bridge.py; rm -rf ~/panel_bridge ~/.termux/boot/panel_bridge.sh"
+  fi
+  a shell rm -rf /sdcard/panel_bridge >/dev/null 2>&1
+}
+
+menu_bridge() {
+  echo "${B}7. Мост реле / IO / ИК → Home Assistant (panel_bridge, MQTT)${N}"
+  echo "  1) Установить или обновить"
+  echo "  2) Состояние и лог"
+  echo "  3) Открыть доступ к ИК-приёмнику и датчику климата (после каждой перезагрузки, нужен root)"
+  echo "  4) Удалить"
+  echo "  0) Назад"
+  case "$(ask "Выбор" 1)" in
+    1) bridge_install ;;
+    2) bridge_status ;;
+    3) connect_panel && { detect_root; bridge_input_access; } ;;
+    4) bridge_remove ;;
+    *) return ;;
+  esac
+}
+
 main_menu() {
   load_conf
   while true; do
@@ -1962,10 +2114,11 @@ main_menu() {
     echo "  4) Диагностика SMT156"
     echo "  5) README по устройству"
     echo "  6) Zigbee → Home Assistant (ZHA или MQTT)"
+    echo "  7) Мост реле / IO / ИК → Home Assistant (panel_bridge)"
     echo "  c) Сменить подключение      q) Выход"
     local c; read -r -p "Выбор: " c || { echo; exit 0; }   # Ctrl+D — выход
     case "$c" in
-      1) menu_backup ;; 2) menu_rollback ;; 3) menu_flash ;; 4) menu_diag ;; 5) menu_readme ;; 6) menu_zigbee ;;
+      1) menu_backup ;; 2) menu_rollback ;; 3) menu_flash ;; 4) menu_diag ;; 5) menu_readme ;; 6) menu_zigbee ;; 7) menu_bridge ;;
       c|C) SERIAL=""; LINK=""; ROOT=""; connect_panel ;;
       q|Q|0) exit 0 ;;
       *) warn "Неизвестный пункт" ;;
@@ -1980,6 +2133,7 @@ case "${1:-}" in
   diag)     load_conf; diagnostics ;;
   zigbee)   load_conf; zigbee_info ;;
   zha)      load_conf; menu_zigbee ;;
+  bridge)   load_conf; menu_bridge ;;
   readme)   load_conf; menu_readme ;;
   -h|--help) awk 'NR>1 && /^set -uo/ {exit} NR>1' "$0" | sed 's/^# \{0,1\}//' ;;
   *)        main_menu ;;

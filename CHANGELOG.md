@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 2.6 — 2026-12-06
+- EN: Menu 7 — panel_bridge installer: checks Termux/Termux:Boot, asks the MQTT settings, writes panel_bridge.json, pushes the files, types the install command into Termux, waits for the start, checks MQTT status; status/log, IR/climate access (root, until reboot), removal. New bridge/install-termux.sh (Python + paho-mqtt, autostart via Termux:Boot with restart loop). panel_bridge.py v3: JSON config file, connect_async with reconnects. README 4.4.
+- RU: Меню 7 — установщик panel_bridge: проверка Termux/Termux:Boot, вопросы о настройках MQTT, запись panel_bridge.json, копирование файлов, набор команды установки в Termux, ожидание запуска, проверка статуса MQTT; состояние и лог, доступ к ИК/климату (root, до перезагрузки), удаление. Новый bridge/install-termux.sh (Python + paho-mqtt, автозапуск через Termux:Boot с перезапуском). panel_bridge.py v3: файл настроек JSON, connect_async с переподключением. README 4.4.
+
 ## 2.5 — 2026-12-06
 - EN: README 3.1 — a separate non-admin Home Assistant user for the panel (fields, dashboard, limits, revoking access); the Panel Assistant install steps in the script remind to sign in as that user.
 - RU: README 3.1 — отдельный пользователь Home Assistant без прав администратора для панели (поля, дашборд, ограничения, отзыв доступа); в шагах установки Panel Assistant скрипт напоминает входить под этим пользователем.
