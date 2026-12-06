@@ -406,6 +406,8 @@ bash -n smt156.sh
 
 Without the menu: `./smt156.sh apk file1.apk folder/ bundle.apks`. The script explains install errors: a different signature (remove the old version), a downgrade (offers `-d`), a build for another CPU (the panel needs `arm64-v8a` or `armeabi-v7a`), a too-new Android version, missing parts of a split app. Files downloaded from F-Droid stay in `~/smt156/apk/`.
 
+**Where to get a new WebView.** The panel has no Google Play, so the new version is downloaded by hand from APKMirror: https://www.apkmirror.com/apk/google-inc/android-system-webview/ (item 8 → 7 opens the page itself). Take the newest version without the «beta» label, variant «arm64-v8a + armeabi-v7a», «Android 10+» or «12L+», «nodpi», type APK, about 90–250 MB. A ~5 MB file does not fit — it is a stub that needs a separate Trichrome Library. The script finds the downloaded file in Downloads by itself and checks the architecture in the file name, the size and that the version is newer than the installed one.
+
 **`INSTALL_FAILED_VERIFICATION_FAILURE: Install not allowed`** — the package verifier rejected the ADB install. The script shows which verifiers the panel has, offers to turn verification off (`settings put global verifier_verify_adb_installs 0` and `package_verifier_enable 0`) and retries. Turn it back on with menu 8 → 6. If the refusal remains after that, it is a firmware restriction: install the APK on the panel itself through a file manager or ask the seller.
 
 ## 6. Safety

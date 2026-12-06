@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 3.2 — 2026-12-06
+- EN: WebView (menu 8 → 7): where and what to download (APKMirror page opened in the browser, variant rules), the newest downloaded WebView file in Downloads is offered automatically; checks the architecture in the file name, the size (rejects ~5 MB Trichrome stubs) and that the version is newer.
+- RU: WebView (меню 8 → 7): где и что скачать (страница APKMirror открывается в браузере, правила выбора варианта); самый свежий скачанный файл WebView из «Загрузок» подставляется сам; проверка архитектуры по имени файла, размера (заготовки Trichrome ~5 МБ отклоняются) и что версия новее.
+
 ## 3.1 — 2026-12-06
 - EN: Menu 8 → 7 — WebView: current provider and allowed packages (dumpsys webviewupdate), install a newer Google WebView from a .apk/.apkm, set-webview-implementation, restart Panel Assistant.
 - RU: Меню 8 → 7 — WebView: текущая реализация и допустимые пакеты (dumpsys webviewupdate), установка новой версии Google WebView из .apk/.apkm, set-webview-implementation, перезапуск Panel Assistant.

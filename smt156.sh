@@ -20,7 +20,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="3.1"
+VERSION="3.2"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -2275,19 +2275,43 @@ webview_info() { # current WebView and the allowed options
   grep -iE 'Valid package|Invalid package|is installed|Package name' <<<"$d" | sed 's/^ */    /' | head -12
 }
 
+WEBVIEW_PAGE="https://www.apkmirror.com/apk/google-inc/android-system-webview/"
+
+webview_find_file() { # the newest downloaded WebView file in the Downloads folder
+  find "$HOME/Загрузки" "$HOME/Downloads" "$WORKDIR/apk" -maxdepth 1 -type f \
+       \( -iname '*webview*.apk' -o -iname '*webview*.apkm' \) -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-
+}
+
 webview_update() {
   connect_panel || return
   say "WebView: update"
   webview_info
-  cat <<'EOF'
+  local cur_name cur_code
+  cur_name=$(ash dumpsys package com.google.android.webview | grep -m1 versionName | sed 's/.*=//')
+  cur_code=$(ash dumpsys package com.google.android.webview | grep -m1 -o 'versionCode=[0-9]*' | cut -d= -f2)
+  cat <<EOF
 
-Download a new Google WebView to the PC, e.g. from APKMirror: package com.google.android.webview,
-variant «arm64-v8a + armeabi-v7a», «Android 10+» or «Android 12L+», nodpi (.apk or .apkm).
-The signature must match the installed WebView — otherwise Android refuses (INSTALL_FAILED_UPDATE_INCOMPATIBLE).
+Where to get a new version: APKMirror → Android System WebView (the page opens in the browser):
+  $WEBVIEW_PAGE
+How to choose:
+  1. The newest version WITHOUT the «beta» label (the panel has ${cur_name:-?} now).
+  2. In the variants table — «arm64-v8a + armeabi-v7a», «Android 10+» (or «12L+»), «nodpi», type APK.
+  3. The downloaded file name must contain «arm64-v8a» (APKMirror puts the architecture in the file name).
+  4. Size — about 90–250 MB. A 5 MB file does NOT fit: it is a stub that needs a separate Trichrome Library.
+  5. «Download APK» → the file is saved to Downloads; the script finds it by itself.
 EOF
-  local f; f=$(ask "Path to the WebView file (.apk/.apkm) or empty — only choose the implementation")
+  have xdg-open && yes_no "Open the page in the browser?" && { xdg-open "$WEBVIEW_PAGE" >/dev/null 2>&1 & }
+  local f; f=$(webview_find_file)
+  f=$(ask "Path to the WebView file (.apk/.apkm), empty — only choose the implementation" "$f")
   if [[ -n "$f" ]]; then
     f="${f/#\~/$HOME}"; [[ -e "$f" ]] || { err "Not found: $f"; return 1; }
+    local code size
+    code=$(basename "$f" | grep -oE -- '-[0-9]{9,}' | head -1 | tr -d -)
+    size=$(( $(stat -c %s "$f") / 1048576 ))
+    echo "File: $(basename "$f"), ${size} MiB${code:+, versionCode $code}"
+    (( size < 20 )) && { warn "The file is too small (${size} MiB) — it is a Trichrome stub that needs the Trichrome Library. Download the full variant."; yes_no "Install anyway?" || return 1; }
+    [[ "$(basename "$f")" == *arm64* ]] || { warn "The file name has no «arm64-v8a» — this may be a variant for another device (x86 or armeabi-v7a only)."; yes_no "Install anyway?" || return 1; }
+    [[ -n "$code" && -n "$cur_code" ]] && (( code <= cur_code )) && { warn "The file version is not newer than the installed one ($code ≤ $cur_code)."; yes_no "Install anyway?" || return 1; }
     APK_FLAGS=(-r); apk_install_one "$f" || return 1
   fi
   local pkg; pkg=$(ask "Which package to use as WebView" "com.google.android.webview")
