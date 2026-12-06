@@ -23,8 +23,10 @@ cat > "$HOME/.termux/boot/panel_bridge.sh" <<'BOOT'
 # started by Termux:Boot after the panel boots; restarts the bridge if it exits
 termux-wake-lock 2>/dev/null || true
 pkill -f panel_bridge.py 2>/dev/null || true
+sleep 1
 cd "$HOME/panel_bridge"
-nohup bash -c 'while true; do python panel_bridge.py; echo "exit $?, restart in 10 s"; sleep 10; done' \
+echo "===== $(date '+%F %T') start" >> "$HOME/panel_bridge/panel_bridge.log"
+nohup bash -c 'while true; do python -u panel_bridge.py; echo "exit $?, restart in 10 s"; sleep 10; done' \
   >> "$HOME/panel_bridge/panel_bridge.log" 2>&1 &
 BOOT
 chmod +x "$HOME/.termux/boot/panel_bridge.sh"

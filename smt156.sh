@@ -20,7 +20,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="2.9"
+VERSION="3.0"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -2090,7 +2090,9 @@ bridge_status() {
   [[ "$ROOT" != none ]] || { warn "Without root the Termux log cannot be read: open Termux → cat ~/panel_bridge/panel_bridge.log"; return; }
   echo "Process: $(ash 'ps -A -o PID,ARGS' | grep '[p]anel_bridge.py' | sed 's/^ *//' | head -2 | tr '\n' ';')"
   echo "Autostart: $(rsh "ls $TERMUX_HOME/.termux/boot/panel_bridge.sh 2>/dev/null" | grep -q boot && echo yes || echo no)"
-  echo "Log:"; rsh "tail -n 20 $TERMUX_HOME/panel_bridge/panel_bridge.log 2>/dev/null" | sed 's/^/    /'
+  echo "Version on the panel: $(rsh "grep -m1 -o '^VERSION = \"[0-9.]*' $TERMUX_HOME/panel_bridge/panel_bridge.py 2>/dev/null" | grep -o '[0-9.]*$' || echo 'older than 3.2')"
+  echo "Log since the last start:"
+  rsh "f=$TERMUX_HOME/panel_bridge/panel_bridge.log; n=\$(grep -n '^=====' \$f 2>/dev/null | tail -1 | cut -d: -f1); tail -n +\${n:-1} \$f 2>/dev/null | tail -n 25" | sed 's/^/    /'
 }
 
 bridge_remove() {

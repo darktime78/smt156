@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/python
-# panel_bridge.py v3.1 — MQTT bridge for the ELC SMT156 (rk3566_t), runs in Termux on the panel.
+# panel_bridge.py v3.2 — MQTT bridge for the ELC SMT156 (rk3566_t), runs in Termux on the panel.
 # Based on the vendor documentation (android13 Smart Home Interface Call):
 #   /dev/gpio_control: GPIO0 = IO-1, GPIO1 = IO-2, GPIO2 = relay 2 (IN2), GPIO3 = relay 1 (IN1)
 #   ioctl: write 0x40000000|value, read 0x80000000, argument — pointer to int gpio
@@ -174,7 +174,11 @@ def _input_loop(client):
                     client.publish(f"{BASE}/humidity", climate_value(value), retain=True)
 
 
+VERSION = "3.2"
+
+
 def main():
+    print(f"panel_bridge {VERSION} start, broker {BROKER}:{PORT}, node {NODE}", flush=True)
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=NODE)
     client.username_pw_set(USER, PASSWORD)
     client.will_set(AVAIL, "offline", retain=True)

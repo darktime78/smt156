@@ -865,3 +865,5 @@ a push "$src/panel_bridge.py" "$src/install-termux.sh" /sdcard/panel_bridge/ >/d
 ok "Обновление запущено в Termux на панели (настройки и пароль не меняются)"	ok "Update started in Termux on the panel (settings and password are unchanged)"
 echo "  Если команда не напечаталась, наберите в Termux: bash /sdcard/panel_bridge/install-termux.sh --update"	echo "  If the command was not typed, type in Termux: bash /sdcard/panel_bridge/install-termux.sh --update"
 echo "  5) Обновить мост (только программа, настройки сохраняются)"	echo "  5) Update the bridge (program only, settings are kept)"
+echo "Версия на панели: $(rsh "grep -m1 -o '^VERSION = \"[0-9.]*' $TERMUX_HOME/panel_bridge/panel_bridge.py 2>/dev/null" | grep -o '[0-9.]*$' || echo 'старше 3.2')"	echo "Version on the panel: $(rsh "grep -m1 -o '^VERSION = \"[0-9.]*' $TERMUX_HOME/panel_bridge/panel_bridge.py 2>/dev/null" | grep -o '[0-9.]*$' || echo 'older than 3.2')"
+echo "Лог после последнего запуска:"	echo "Log since the last start:"

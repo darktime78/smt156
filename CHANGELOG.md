@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 3.0 — 2026-12-06
+- EN: panel_bridge 3.2 prints its version at start; the autostart writes a «===== date start» marker and runs Python unbuffered; menu 7 → 2 shows the bridge version on the panel and only the log since the last start (old errors no longer look current).
+- RU: panel_bridge 3.2 пишет версию при запуске; автозапуск ставит в лог отметку «===== дата start» и запускает Python без буферизации; меню 7 → 2 показывает версию моста на панели и только лог после последнего запуска (старые ошибки больше не выглядят текущими).
+
 ## 2.9 — 2026-12-06
 - EN: panel_bridge 3.1: fix UnicodeDecodeError on non-UTF-8 input device names in /proc/bus/input/devices (seen on SMT156); the IR/climate thread restarts after errors instead of dying. Menu 7 → 5 and `install-termux.sh --update`: update only the bridge program, keeping settings.
 - RU: panel_bridge 3.1: исправлена ошибка UnicodeDecodeError из-за имён устройств ввода не в UTF-8 в /proc/bus/input/devices (встречается на SMT156); поток ИК/климата перезапускается после ошибок, а не останавливается. Меню 7 → 5 и `install-termux.sh --update`: обновить только программу моста с сохранением настроек.
