@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 2.2 — 2026-12-06
+- EN: Menu 3 → 3 (full flash) works without upgrade_tool: the same steps through rkdeveloptool — `ul` MiniLoaderAll.bin, `gpt` parameter.txt, `wlx` every partition image (names from parameter.txt, files from package-file); stops before writing images if the loader or GPT fails, does not reboot if an image fails. upgrade_tool path may be a folder; a lost exec bit is fixed.
+- RU: Меню 3 → 3 (полная прошивка) работает без upgrade_tool: те же шаги через rkdeveloptool — `ul` MiniLoaderAll.bin, `gpt` parameter.txt, `wlx` всех образов разделов (имена из parameter.txt, файлы из package-file); при ошибке загрузчика или GPT образы не пишутся, при ошибке образа панель не перезагружается. Путь к upgrade_tool можно указать папкой; потерянный бит запуска восстанавливается.
+
 ## 2.1 — 2026-12-06
 - EN: Menu 3: the SMT156 model check (searching all images incl. super.img for the model string) can be skipped with a question, if you are sure about the file; the default is to check. The partition table comparison still runs.
 - RU: Меню 3: проверку модели SMT156 (поиск строки модели во всех образах, включая super.img) можно пропустить по вопросу, если вы уверены в файле; по умолчанию проверка выполняется. Сравнение таблицы разделов остаётся.

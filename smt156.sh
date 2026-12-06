@@ -18,7 +18,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="2.1"
+VERSION="2.2"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -918,15 +918,63 @@ fw_flash_parts() {
 }
 
 fw_flash_full() {
-  [[ -n "$FW_FILE" ]] || { fw_check || return; }
+  [[ -n "$FW_FILE" && -d "$FW_OUT/out/Image" ]] || { fw_check || return; }
   local ut; ut=$(command -v upgrade_tool || true)
   [[ -z "$ut" && -x "$WORKDIR/tools/upgrade_tool" ]] && ut="$WORKDIR/tools/upgrade_tool"
-  [[ -z "$ut" ]] && ut=$(ask "Path to upgrade_tool (Rockchip Linux_Upgrade_Tool / rkbin/tools)")
-  [[ -x "$ut" ]] || { err "upgrade_tool not found"; return 1; }
+  if [[ -z "$ut" ]]; then
+    echo "upgrade_tool (Rockchip's closed-source program) not found. Options:"
+    echo "  1) Flash the whole firmware via rkdeveloptool — same as «upgrade_tool uf»: loader, partition table, all images"
+    echo "  2) Give the path to upgrade_tool (file or Linux_Upgrade_Tool folder)"
+    echo "  0) Back"
+    case "$(ask "Choice" 1)" in
+      1) fw_flash_full_rk; return ;;
+      2) ut=$(ask "Path to upgrade_tool"); ut="${ut/#\~/$HOME}"; [[ -d "$ut" ]] && ut="$ut/upgrade_tool" ;;
+      *) return ;;
+    esac
+  fi
+  [[ -f "$ut" && ! -x "$ut" ]] && chmod +x "$ut" 2>/dev/null   # unzipping often loses the exec bit
+  [[ -x "$ut" ]] || { err "upgrade_tool not found: $ut"; return 1; }
   warn "upgrade_tool uf will update the bootloader and partition table. The lf/ef commands are NOT used."
   confirm_word "Flash the whole $(basename "$FW_FILE")?" || return
   to_loader || return
   sudo "$ut" uf "$FW_FILE" && ok "Flashing finished" || err "upgrade_tool returned an error"
+}
+
+fw_flash_full_rk() { # full flash without upgrade_tool: ul (loader) → gpt (table) → wlx of all images
+  local out="$FW_OUT/out" img="$FW_OUT/out/Image" ldr par n f list=() files=()
+  ldr=$(ls "$img"/MiniLoaderAll*.bin "$out"/MiniLoaderAll*.bin 2>/dev/null | head -1)
+  par="$out/parameter.txt"; [[ -f "$par" ]] || par="$img/parameter.txt"
+  [[ -f "$ldr" ]] || { err "The firmware has no MiniLoaderAll.bin — full flashing this way is impossible."; return 1; }
+  [[ -f "$par" ]] || { err "The firmware has no parameter.txt — full flashing this way is impossible."; return 1; }
+  rk_check || return 1
+  local rkh; rkh=$(rkdeveloptool -h 2>&1)
+  if ! grep -q 'UpgradeLoader' <<<"$rkh" || ! grep -q 'WriteGPT' <<<"$rkh"; then
+    err "Your rkdeveloptool does not support ul/gpt — update it: yay -S rkdeveloptool-git --rebuild"; return 1
+  fi
+  for n in $(grep -oE '\([^)]+\)' "$par" | tr -d '()' | cut -d: -f1); do   # partitions from parameter.txt
+    f=""
+    [[ -f "$out/package-file" ]] && f=$(awk -v n="$n" '$1==n {print $2; exit}' "$out/package-file")
+    [[ -n "$f" && -f "$out/$f" ]] && f="$out/$f" || f="$img/$n.img"
+    [[ -f "$f" ]] && { list+=("$n"); files+=("$f"); }
+  done
+  ((${#list[@]})) || { err "No images found for the partitions in parameter.txt"; return 1; }
+  echo "Loader:          $(basename "$ldr")"
+  echo "Partition table: $(basename "$par") → GPT"
+  echo "Images:          ${list[*]}"
+  warn "This is a full reflash: the loader and partition table are updated, data and Panel Assistant are erased."
+  warn "Whole-memory erase commands (ef/lf) are not used: serial number and MAC are not touched."
+  confirm_word "Flash the whole $(basename "$FW_FILE") via rkdeveloptool? Is the backup done?" || return
+  to_loader || return
+  printf '  %-14s ' "loader"; if rk ul "$ldr" >/dev/null 2>&1; then echo "${G}ok${N}"; else echo "${R}ERROR${N}"; err "Loader not written — stopping here (partition table and images untouched)."; return 1; fi
+  printf '  %-14s ' "gpt"; if rk gpt "$par" >/dev/null 2>&1; then echo "${G}ok${N}"; else echo "${R}ERROR${N}"; err "Partition table not written — not writing images. Retry or restore a backup (menu 2 → 4)."; return 1; fi
+  local i bad=0
+  for i in "${!list[@]}"; do
+    printf '  %-14s %8s MiB\n' "${list[$i]}" "$(( $(stat -c %s "${files[$i]}") / 1048576 ))"
+    if rk wlx "${list[$i]}" "${files[$i]}"; then echo "  ${G}ok${N}"; else echo "  ${R}ERROR${N}"; bad=1; fi   # rkdeveloptool prints its own progress
+  done
+  (( bad )) && { err "Some images were not written — not rebooting. Retry the item or restore a backup (menu 2 → 4)."; return 1; }
+  rk rd >/dev/null 2>&1
+  ok "Done. The first boot takes up to 10 minutes. Stuck on the logo > 10 min → recovery → Wipe data."
 }
 
 install_pa() {
@@ -980,7 +1028,7 @@ menu_flash() {
   echo "${B}3. Flash a new version and install Panel Assistant${N}"
   echo "  1) Check and unpack the firmware file (model, partitions)"
   echo "  2) Flash per partition (rkdeveloptool, bootloader untouched) — recommended"
-  echo "  3) Flash whole image (upgrade_tool uf)"
+  echo "  3) Flash the whole firmware (loader + partition table + all images: upgrade_tool uf or rkdeveloptool)"
   echo "  4) Install Panel Assistant"
   echo "  5) Full process: check → backup → per-partition flash → PA install"
   echo "  0) Back"

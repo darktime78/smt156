@@ -18,7 +18,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="2.1"
+VERSION="2.2"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- язык интерфейса: --lang ru|en, SMT156_LANG или локаль системы ($LANG)
 THIS_LANG=ru
@@ -918,15 +918,63 @@ fw_flash_parts() {
 }
 
 fw_flash_full() {
-  [[ -n "$FW_FILE" ]] || { fw_check || return; }
+  [[ -n "$FW_FILE" && -d "$FW_OUT/out/Image" ]] || { fw_check || return; }
   local ut; ut=$(command -v upgrade_tool || true)
   [[ -z "$ut" && -x "$WORKDIR/tools/upgrade_tool" ]] && ut="$WORKDIR/tools/upgrade_tool"
-  [[ -z "$ut" ]] && ut=$(ask "Путь к upgrade_tool (Rockchip Linux_Upgrade_Tool / rkbin/tools)")
-  [[ -x "$ut" ]] || { err "upgrade_tool не найден"; return 1; }
+  if [[ -z "$ut" ]]; then
+    echo "upgrade_tool (закрытая программа Rockchip) не найден. Варианты:"
+    echo "  1) Прошить целиком через rkdeveloptool — то же, что «upgrade_tool uf»: загрузчик, таблица разделов, все образы"
+    echo "  2) Указать путь к upgrade_tool (файл или папка Linux_Upgrade_Tool)"
+    echo "  0) Назад"
+    case "$(ask "Выбор" 1)" in
+      1) fw_flash_full_rk; return ;;
+      2) ut=$(ask "Путь к upgrade_tool"); ut="${ut/#\~/$HOME}"; [[ -d "$ut" ]] && ut="$ut/upgrade_tool" ;;
+      *) return ;;
+    esac
+  fi
+  [[ -f "$ut" && ! -x "$ut" ]] && chmod +x "$ut" 2>/dev/null   # после распаковки zip бит запуска часто теряется
+  [[ -x "$ut" ]] || { err "upgrade_tool не найден: $ut"; return 1; }
   warn "upgrade_tool uf обновит загрузчик и таблицу разделов. Команды lf/ef НЕ используются."
   confirm_word "Прошить $(basename "$FW_FILE") целиком?" || return
   to_loader || return
   sudo "$ut" uf "$FW_FILE" && ok "Прошивка завершена" || err "upgrade_tool вернул ошибку"
+}
+
+fw_flash_full_rk() { # полная прошивка без upgrade_tool: ul (загрузчик) → gpt (таблица) → wlx всех образов
+  local out="$FW_OUT/out" img="$FW_OUT/out/Image" ldr par n f list=() files=()
+  ldr=$(ls "$img"/MiniLoaderAll*.bin "$out"/MiniLoaderAll*.bin 2>/dev/null | head -1)
+  par="$out/parameter.txt"; [[ -f "$par" ]] || par="$img/parameter.txt"
+  [[ -f "$ldr" ]] || { err "В прошивке нет MiniLoaderAll.bin — полная прошивка этим способом невозможна."; return 1; }
+  [[ -f "$par" ]] || { err "В прошивке нет parameter.txt — полная прошивка этим способом невозможна."; return 1; }
+  rk_check || return 1
+  local rkh; rkh=$(rkdeveloptool -h 2>&1)
+  if ! grep -q 'UpgradeLoader' <<<"$rkh" || ! grep -q 'WriteGPT' <<<"$rkh"; then
+    err "Ваш rkdeveloptool не умеет ul/gpt — обновите: yay -S rkdeveloptool-git --rebuild"; return 1
+  fi
+  for n in $(grep -oE '\([^)]+\)' "$par" | tr -d '()' | cut -d: -f1); do   # разделы из parameter.txt
+    f=""
+    [[ -f "$out/package-file" ]] && f=$(awk -v n="$n" '$1==n {print $2; exit}' "$out/package-file")
+    [[ -n "$f" && -f "$out/$f" ]] && f="$out/$f" || f="$img/$n.img"
+    [[ -f "$f" ]] && { list+=("$n"); files+=("$f"); }
+  done
+  ((${#list[@]})) || { err "Не нашёл образов для разделов из parameter.txt"; return 1; }
+  echo "Загрузчик:       $(basename "$ldr")"
+  echo "Таблица разделов: $(basename "$par") → GPT"
+  echo "Образы:          ${list[*]}"
+  warn "Это полная перепрошивка: обновятся загрузчик и таблица разделов, данные и Panel Assistant будут стёрты."
+  warn "Команды стирания всей памяти (ef/lf) не используются: серийный номер и MAC не трогаются."
+  confirm_word "Прошить $(basename "$FW_FILE") целиком через rkdeveloptool? Бэкап сделан?" || return
+  to_loader || return
+  printf '  %-14s ' "loader"; if rk ul "$ldr" >/dev/null 2>&1; then echo "${G}ok${N}"; else echo "${R}ОШИБКА${N}"; err "Загрузчик не записан — дальше не продолжаю (таблица разделов и образы не тронуты)."; return 1; fi
+  printf '  %-14s ' "gpt"; if rk gpt "$par" >/dev/null 2>&1; then echo "${G}ok${N}"; else echo "${R}ОШИБКА${N}"; err "Таблица разделов не записана — образы не пишу. Повторите или восстановите бэкап (меню 2 → 4)."; return 1; fi
+  local i bad=0
+  for i in "${!list[@]}"; do
+    printf '  %-14s %8s МиБ\n' "${list[$i]}" "$(( $(stat -c %s "${files[$i]}") / 1048576 ))"
+    if rk wlx "${list[$i]}" "${files[$i]}"; then echo "  ${G}ok${N}"; else echo "  ${R}ОШИБКА${N}"; bad=1; fi   # прогресс выводит сам rkdeveloptool
+  done
+  (( bad )) && { err "Часть образов не записалась — не перезагружаю. Повторите пункт или восстановите бэкап (меню 2 → 4)."; return 1; }
+  rk rd >/dev/null 2>&1
+  ok "Готово. Первая загрузка — до 10 минут. Зависла на логотипе > 10 мин → recovery → Wipe data."
 }
 
 install_pa() {
@@ -980,7 +1028,7 @@ menu_flash() {
   echo "${B}3. Прошивка новой версией и установка Panel Assistant${N}"
   echo "  1) Проверить и распаковать файл прошивки (модель, разделы)"
   echo "  2) Прошить по разделам (rkdeveloptool, загрузчик не трогается) — рекомендуется"
-  echo "  3) Прошить целиком (upgrade_tool uf)"
+  echo "  3) Прошить целиком (загрузчик + таблица разделов + все образы: upgrade_tool uf или rkdeveloptool)"
   echo "  4) Установить Panel Assistant"
   echo "  5) Весь процесс: проверка → бэкап → прошивка по разделам → установка PA"
   echo "  0) Назад"
