@@ -154,6 +154,34 @@ The Panel Assistant integration is not built into Home Assistant: first download
 
 Installation: Home Assistant → Devices & services → Panel Assistant → "Add a panel on your network" (network ADB required) or "Install using USB" in Chrome/Edge. Script: menu 3 → 4.
 
+### 3.1. A separate Home Assistant user for the panel
+
+The panel can run under your own account, but a separate user without administrator rights is the better choice:
+
+- anyone can walk up to a wall panel — with an admin account it opens HA settings and add-ons;
+- the panel's sign-in can be revoked on its own, without touching phones and PCs;
+- the logbook shows that an action came from the panel;
+- Panel Assistant picks a dashboard this user can access: the one chosen manually → the user's default → the system default → the first available.
+
+**How to create it** (as an administrator): Settings → People → «Add person»
+
+| Field | Value |
+| --- | --- |
+| Name | e.g. «Kitchen panel» |
+| Allow login | on |
+| Username | e.g. `panel-kitchen` (one per panel) |
+| Password | a separate, long one |
+| Administrator | **off** |
+| Can only log in from the local network | **on** |
+
+Then, when setting up the panel («Open the panel's setup page» → sign in), sign in as this user. The Panel Assistant integration is installed and configured by an administrator; the panel does not need those rights.
+
+**A dashboard for the panel.** Settings → Dashboards → «Add dashboard», set who can see it, and choose it in Panel Assistant for this panel (or make it the panel user's default: sign in as that user → Profile → «Dashboard»).
+
+**Limitation.** Home Assistant has no per-device permissions: a non-admin user can still control every entity (through the API or by opening other dashboards). A separate user protects the settings, not the devices. For locks, alarms and gates use cards with a confirmation or a PIN code.
+
+**If the panel is removed or lost:** Settings → People → the panel user → turn off login (or that user's Profile → Refresh tokens → delete), then remove the panel in the Panel Assistant integration.
+
 ## 4. Connecting the features to Home Assistant
 
 | Feature | Path into HA | Status |

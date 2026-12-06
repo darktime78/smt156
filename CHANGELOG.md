@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 2.5 — 2026-12-06
+- EN: README 3.1 — a separate non-admin Home Assistant user for the panel (fields, dashboard, limits, revoking access); the Panel Assistant install steps in the script remind to sign in as that user.
+- RU: README 3.1 — отдельный пользователь Home Assistant без прав администратора для панели (поля, дашборд, ограничения, отзыв доступа); в шагах установки Panel Assistant скрипт напоминает входить под этим пользователем.
+
 ## 2.4 — 2026-12-06
 - EN: Menu 3 → 6 (also offered from 3 → 4): installing the Panel Assistant integration into Home Assistant when it is missing from «Add integration». Optional API check (version ≥ 2026.8.3, HACS present, integration set up) with a long-lived token kept in memory only; Marketplace (HA 2026.11+) or HACS custom repository with my.home-assistant.io links; install of the latest release over SSH into /config/custom_components/panel_assistant; HACS install over SSH (get.hacs.xyz); optional `ha core restart`.
 - RU: Меню 3 → 6 (предлагается и из 3 → 4): установка интеграции Panel Assistant в Home Assistant, если её нет в «Добавить интеграцию». Проверка по API (версия ≥ 2026.8.3, есть ли HACS, настроена ли интеграция) с долгосрочным токеном, который хранится только в памяти; Marketplace (HA 2026.11+) или пользовательский репозиторий HACS со ссылками my.home-assistant.io; установка последнего релиза по SSH в /config/custom_components/panel_assistant; установка HACS по SSH (get.hacs.xyz); по желанию `ha core restart`.

@@ -18,7 +18,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="2.4"
+VERSION="2.5"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -1145,6 +1145,8 @@ install_pa() {
   3. Panel address: $ip
   4. On the panel tap «Allow» (tick «Always allow from this computer»)
   5. «Open the panel's setup page» → name, sign in as the panel user, dashboard, area
+     Sign in as a separate HA user without administrator rights, local login only
+     (Settings → People → «Add person»; details — README, section 3.1).
 EOF
     have xdg-open && xdg-open "$HA_URL/config/integrations/dashboard" >/dev/null 2>&1 &
     pause

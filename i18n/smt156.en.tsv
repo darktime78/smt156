@@ -742,3 +742,5 @@ echo "затем снова меню 3 → 6 → 1."	echo "then menu 3 → 6 →
 if ! yes_no "Интеграция Panel Assistant уже есть в Home Assistant (видна в «Добавить интеграцию»)?"; then	if ! yes_no "Is the Panel Assistant integration already in Home Assistant (visible in «Add integration»)?"; then
 echo "  6) Интеграция Panel Assistant в Home Assistant (Marketplace / HACS / SSH), если её нет в списке"	echo "  6) Panel Assistant integration in Home Assistant (Marketplace / HACS / SSH), if it is not in the list"
 [[ -z "${HA_VER:-}" ]] && echo "Home Assistant 2026.11 и новее: найдите «Panel Assistant» в Marketplace и скачайте. Более старые версии — через HACS:"	[[ -z "${HA_VER:-}" ]] && echo "Home Assistant 2026.11 and newer: find «Panel Assistant» in the Marketplace and download it. Older versions — through HACS:"
+Вход — под отдельным пользователем HA без прав администратора, только локальный вход	Sign in as a separate HA user without administrator rights, local login only
+(Настройки → Люди → «Добавить человека»; подробнее — README, раздел 3.1).	(Settings → People → «Add person»; details — README, section 3.1).
