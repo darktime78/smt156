@@ -150,6 +150,8 @@ In the vendor example the gateway EUI is `38398FFFFEBF0FA8`, the device `60A423F
 | Voice (mic/speaker) | Enable manually: Configure → Voice |
 | WebView | Google WebView, no replacement needed |
 
+The Panel Assistant integration is not built into Home Assistant: first download it from a catalog — the Marketplace (HA 2026.11 and newer) or HACS (custom repository `https://github.com/panel-assistant/ha-integration`, type Integration), then restart HA. HA 2026.8.3 or newer is required. The script helps with this in menu 3 → 6: it checks the HA version and HACS over the API (with a long-lived token, never saved), opens the links, can download the latest release over SSH into `/config/custom_components/panel_assistant` (the «Terminal & SSH» add-on) or install HACS itself.
+
 Installation: Home Assistant → Devices & services → Panel Assistant → "Add a panel on your network" (network ADB required) or "Install using USB" in Chrome/Edge. Script: menu 3 → 4.
 
 ## 4. Connecting the features to Home Assistant

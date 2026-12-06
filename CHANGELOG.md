@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 2.4 — 2026-12-06
+- EN: Menu 3 → 6 (also offered from 3 → 4): installing the Panel Assistant integration into Home Assistant when it is missing from «Add integration». Optional API check (version ≥ 2026.8.3, HACS present, integration set up) with a long-lived token kept in memory only; Marketplace (HA 2026.11+) or HACS custom repository with my.home-assistant.io links; install of the latest release over SSH into /config/custom_components/panel_assistant; HACS install over SSH (get.hacs.xyz); optional `ha core restart`.
+- RU: Меню 3 → 6 (предлагается и из 3 → 4): установка интеграции Panel Assistant в Home Assistant, если её нет в «Добавить интеграцию». Проверка по API (версия ≥ 2026.8.3, есть ли HACS, настроена ли интеграция) с долгосрочным токеном, который хранится только в памяти; Marketplace (HA 2026.11+) или пользовательский репозиторий HACS со ссылками my.home-assistant.io; установка последнего релиза по SSH в /config/custom_components/panel_assistant; установка HACS по SSH (get.hacs.xyz); по желанию `ha core restart`.
+
 ## 2.3 — 2026-12-06
 - EN: Fix: the panel running Android (USB ID 2207:0017, "rk3566_t") was taken for Loader mode, so flashing did not switch it to Loader. Only rockusb IDs (2207:3xxa…f, e.g. 350a) now count as Loader/MaskROM. Menu 3 → 3 can download upgrade_tool from the third-party GitHub mirror vicharak-in/Linux_Upgrade_Tool (with a warning, ELF check, SHA-256 and missing-library check).
 - RU: Исправлено: панель в Android (USB ID 2207:0017, «rk3566_t») принималась за режим Loader, и перед прошивкой скрипт не переводил её в Loader. Теперь Loader/MaskROM — только ID rockusb (2207:3xxa…f, например 350a). Меню 3 → 3 может скачать upgrade_tool из стороннего зеркала GitHub vicharak-in/Linux_Upgrade_Tool (с предупреждением, проверкой ELF, SHA-256 и недостающих библиотек).

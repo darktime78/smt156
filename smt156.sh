@@ -18,7 +18,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="2.3"
+VERSION="2.4"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -999,6 +999,111 @@ fw_flash_full_rk() { # full flash without upgrade_tool: ul (loader) → gpt (tab
   ok "Done. The first boot takes up to 10 minutes. Stuck on the logo > 10 min → recovery → Wipe data."
 }
 
+# ------------------------------------------------- Panel Assistant integration in HA
+PA_REPO="panel-assistant/ha-integration"
+PA_MY_HACS="https://my.home-assistant.io/redirect/hacs_repository/?owner=panel-assistant&repository=ha-integration&category=integration"
+PA_MY_FLOW="https://my.home-assistant.io/redirect/config_flow_start/?domain=panel_assistant"
+HA_TOKEN=""          # HA long-lived token — kept in memory only, never written to disk
+
+ha_api() { # ha_api <path> — GET to the Home Assistant REST API
+  [[ -n "$HA_TOKEN" ]] || return 1
+  curl -fsS -m 10 -H "Authorization: Bearer $HA_TOKEN" "${HA_URL%/}/api/$1"
+}
+ver_ge() { [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" == "$2" ]]; }   # ver_ge A B → A ≥ B
+open_url() { echo "  $1"; have xdg-open && xdg-open "$1" >/dev/null 2>&1 & }
+
+pa_integration_check() { # HA version, whether HACS and Panel Assistant are present (via API if a token is given)
+  HA_URL=$(ask "Home Assistant address" "$HA_URL"); save_conf
+  HA_HAS_HACS=""; HA_HAS_PA=""
+  if [[ -z "$HA_TOKEN" ]] && yes_no "Check Home Assistant over the API (needs a long-lived token: profile → Security → Long-lived access tokens)?"; then
+    read -r -s -p "Token (not saved to disk): " HA_TOKEN; echo
+  fi
+  local cfg; cfg=$(ha_api config 2>/dev/null) || { [[ -n "$HA_TOKEN" ]] && warn "The API did not answer: check the address $HA_URL and the token."; HA_VER=""; return 0; }
+  HA_VER=$(grep -oE '"version": *"[^"]+"' <<<"$cfg" | head -1 | cut -d'"' -f4)
+  HA_HAS_HACS=no; HA_HAS_PA=no
+  grep -q '"hacs"' <<<"$cfg" && HA_HAS_HACS=yes
+  grep -q '"panel_assistant"' <<<"$cfg" && HA_HAS_PA=yes
+  ok "Home Assistant $HA_VER; HACS: $HA_HAS_HACS; Panel Assistant set up: $HA_HAS_PA"
+  ver_ge "$HA_VER" 2026.8.3 || warn "Panel Assistant needs Home Assistant 2026.8.3 or newer — update HA first."
+}
+
+pa_integration() { # install the Panel Assistant integration into Home Assistant
+  say "Panel Assistant integration in Home Assistant"
+  echo "Panel Assistant is not a built-in integration: it shows up in «Add integration» only after"
+  echo "downloading it from a catalog ($PA_REPO on GitHub). Home Assistant 2026.8.3 or newer is required."
+  HA_VER=""; pa_integration_check
+  [[ "${HA_HAS_PA:-no}" == yes ]] && { ok "The integration is already added — go on to installing on the panel (menu 3 → 4)."; return 0; }
+  echo
+  echo "  1) Through the HA catalog: Marketplace (HA 2026.11 and newer) or HACS — recommended, updates arrive by themselves"
+  echo "  2) Without a catalog — download the latest release over SSH into /config/custom_components (needs the «Terminal & SSH» add-on)"
+  echo "  3) Install HACS over SSH (if there is no HACS and HA is older than 2026.11)"
+  echo "  0) Back"
+  case "$(ask "Choice" 1)" in
+    1) pa_integration_catalog ;;
+    2) pa_integration_ssh ;;
+    3) hacs_install_ssh ;;
+    *) return ;;
+  esac
+}
+
+pa_integration_catalog() {
+  if [[ -n "${HA_VER:-}" ]] && ver_ge "$HA_VER" 2026.11; then
+    echo "Home Assistant $HA_VER: find «Panel Assistant» in the Marketplace and download it, then restart HA."
+  else
+    [[ -z "${HA_VER:-}" ]] && echo "Home Assistant 2026.11 and newer: find «Panel Assistant» in the Marketplace and download it. Older versions — through HACS:"
+    [[ "${HA_HAS_HACS:-}" == no ]] && warn "HACS was not found in this Home Assistant — install it (item 3) or choose item 2."
+    cat <<EOF
+HACS → ⋮ (top right) → «Custom repositories»:
+    Repository: https://github.com/$PA_REPO
+    Type:       Integration
+→ find «Panel Assistant» → «Download» → restart Home Assistant.
+A link that opens this repository in your HA's HACS:
+EOF
+    open_url "$PA_MY_HACS"
+  fi
+  pause
+  echo "After HA restarts — add the integration:"; open_url "$PA_MY_FLOW"
+}
+
+ha_ssh_target() { # ask for the Home Assistant SSH address → HA_SSH (ssh argument array)
+  local host port user
+  host=$(ask "Home Assistant SSH: address" "$(sed -E 's#^https?://##; s#[:/].*##' <<<"$HA_URL")")
+  port=$(ask "SSH: port (Terminal & SSH add-on — 22)" 22)
+  user=$(ask "SSH: user" root)
+  HA_SSH=(-p "$port" -o ConnectTimeout=10 "$user@$host")
+  ssh "${HA_SSH[@]}" 'ls -d /config /homeassistant 2>/dev/null' >/dev/null || { err "SSH did not connect. In HA: Settings → Add-ons → «Terminal & SSH» → key or password, port 22, start it."; return 1; }
+}
+
+pa_integration_ssh() {
+  need ssh "sudo pacman -S openssh" || return 1
+  warn "Install without a catalog: the integration will have to be updated the same way, with this item."
+  ha_ssh_target || return 1
+  ssh "${HA_SSH[@]}" 'set -e
+    cd /config 2>/dev/null || cd /homeassistant
+    mkdir -p custom_components; t=$(mktemp -d)
+    url=$(wget -qO- https://api.github.com/repos/panel-assistant/ha-integration/releases/latest 2>/dev/null | sed -n "s/.*\"tarball_url\": *\"\([^\"]*\)\".*/\1/p" | head -1)
+    [ -n "$url" ] || url=https://github.com/panel-assistant/ha-integration/archive/refs/heads/main.tar.gz
+    echo "download: $url"
+    wget -qO "$t/pa.tgz" "$url"; tar xzf "$t/pa.tgz" -C "$t"
+    src=$(find "$t" -type d -path "*custom_components/panel_assistant" | head -1); [ -n "$src" ]
+    rm -rf custom_components/panel_assistant; cp -r "$src" custom_components/; rm -rf "$t"
+    grep -o "\"version\": *\"[^\"]*\"" custom_components/panel_assistant/manifest.json' \
+    && ok "Integration copied to custom_components/panel_assistant" || { err "Failed (HA has no internet, or no wget/tar in SSH)"; return 1; }
+  if yes_no "Restart Home Assistant now (ha core restart)?"; then ssh "${HA_SSH[@]}" 'ha core restart' && ok "HA is restarting (1–2 min)"; fi
+  echo "After the restart — add the integration:"; open_url "$PA_MY_FLOW"
+}
+
+hacs_install_ssh() {
+  need ssh "sudo pacman -S openssh" || return 1
+  echo "HACS is installed by the official get.hacs.xyz script into /config/custom_components/hacs."
+  ha_ssh_target || return 1
+  ssh "${HA_SSH[@]}" 'cd /config 2>/dev/null || cd /homeassistant; wget -O - https://get.hacs.xyz | bash -' \
+    && ok "HACS copied" || { err "HACS installation failed"; return 1; }
+  if yes_no "Restart Home Assistant now (ha core restart)?"; then ssh "${HA_SSH[@]}" 'ha core restart'; fi
+  echo "After the restart: Settings → Devices & services → Add integration → HACS (sign in with GitHub),"
+  echo "then menu 3 → 6 → 1 again."
+}
+
 install_pa() {
   say "Installing Panel Assistant"
   connect_panel || return
@@ -1019,6 +1124,9 @@ install_pa() {
   [[ "$LINK" == usb ]] && enable_net_adb
   local ip; ip=$(panel_ip)
   HA_URL=$(ask "Home Assistant address" "$HA_URL"); save_conf
+  if ! yes_no "Is the Panel Assistant integration already in Home Assistant (visible in «Add integration»)?"; then
+    pa_integration || return
+  fi
   echo "  1) Install from Home Assistant (recommended)"
   echo "  2) Project console installer"
   if [[ "$(ask "Method" 1)" == 2 ]]; then
@@ -1053,12 +1161,14 @@ menu_flash() {
   echo "  3) Flash the whole firmware (loader + partition table + all images: upgrade_tool uf or rkdeveloptool)"
   echo "  4) Install Panel Assistant"
   echo "  5) Full process: check → backup → per-partition flash → PA install"
+  echo "  6) Panel Assistant integration in Home Assistant (Marketplace / HACS / SSH), if it is not in the list"
   echo "  0) Back"
   case "$(ask "Choice" 5)" in
     1) fw_check ;;
     2) fw_flash_parts ;;
     3) fw_flash_full ;;
     4) install_pa ;;
+    6) pa_integration ;;
     5) fw_check || return
        yes_no "Make a fresh backup before flashing (recommended)?" && menu_backup
        fw_flash_parts || return

@@ -150,6 +150,8 @@ adb shell getevent -p /dev/input/event5 # текущее значение оси
 | Голос (микрофон/динамик) | Включается вручную: Configure → Voice |
 | WebView | Google WebView, замена не нужна |
 
+Интеграции Panel Assistant нет в Home Assistant «из коробки»: сначала её скачивают из каталога — Marketplace (HA 2026.11 и новее) или HACS (пользовательский репозиторий `https://github.com/panel-assistant/ha-integration`, тип Integration), затем перезапускают HA. Нужен HA 2026.8.3 или новее. Скрипт помогает с этим в меню 3 → 6: проверяет версию HA и наличие HACS по API (с долгосрочным токеном, токен не сохраняется), открывает ссылки, может скачать последний релиз по SSH в `/config/custom_components/panel_assistant` (дополнение «Terminal & SSH») или установить сам HACS.
+
 Установка: Home Assistant → Устройства и службы → Panel Assistant → «Add a panel on your network» (нужен ADB по сети) или «Install using USB» в Chrome/Edge. Скрипт: меню 3 → 4.
 
 ## 4. Подключение возможностей к Home Assistant
