@@ -338,8 +338,8 @@ chmod +x smt156.sh smt156.ru.sh
 | 3. Firmware + PA | File check (RKFW/RKAF/GPT), unpacking with the built-in Python unpacker (`~/smt156/tools/rkunpack.py`, no external tools needed), `ZX-SMT156` string check, partition table comparison; per-partition flashing without the bootloader or a full flash via `upgrade_tool uf`, or, without it, via `rkdeveloptool` (`ul` loader → `gpt` partition table → `wlx` all images); PA install. |
 | 4. Diagnostics | `summary.md` report + archive: firmware, root, network and MAC, partitions, apps, WebView, `/dev` nodes, temperature/humidity (with scale), IR, RS485, radio module processes and UART, open ports, Zigbee gateway EUI, OTBR. Installs the vendor test app `smt-demo.apk`, live `getevent` stream. |
 | 5. README | Copies this file to the work folder and creates `README-device.md` with your panel's data from the last diagnostics. |
-| 7. panel_bridge bridge | Install the relay/IO/IR bridge in Termux on the panel, status and log, IR/climate access, removal (section 4.4). |
 | 6. Zigbee → HA | Status; EFR32 bridge for ZHA (EZSP over TCP 6638, survives reboots, /system untouched); restore the stock gateway; MQTT mode instructions; module firmware and parameter backup, comparison with downloaded images, `.gbl` flashing, bridge speed (section 4.3). |
+| 7. panel_bridge bridge | Install the relay/IO/IR bridge in Termux on the panel, status and log, IR/climate access, removal (section 4.4). |
 
 ### 5.1. Network vs USB backup — how complete are they
 
