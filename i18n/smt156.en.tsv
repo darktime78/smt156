@@ -859,3 +859,9 @@ echo "  Варианты: поставить APK на самой панели ч
 echo "  выяснить у продавца, как снять ограничение, или посмотреть верификаторы: adb shell dumpsys package | grep -A3 -i verifier"	echo "  ask the seller how to lift the restriction, or look at the verifiers: adb shell dumpsys package | grep -A3 -i verifier"
 APK_VERIFY_OFF=""; ok "Проверка установок через ADB снова включена"	APK_VERIFY_OFF=""; ok "Verification of installs over ADB is on again"
 echo "  6) Снова включить проверку установок через ADB (если отключали)"	echo "  6) Turn verification of installs over ADB back on (if it was turned off)"
+bridge_update() { # обновить только panel_bridge.py, настройки на панели остаются	bridge_update() { # update panel_bridge.py only, the settings on the panel stay
+local src; src=$(bridge_src) || { err "Нет bridge/panel_bridge.py рядом со скриптом — скачайте репозиторий целиком."; return 1; }	local src; src=$(bridge_src) || { err "No bridge/panel_bridge.py next to the script — download the whole repository."; return 1; }
+a push "$src/panel_bridge.py" "$src/install-termux.sh" /sdcard/panel_bridge/ >/dev/null || { err "adb push не удался"; return 1; }	a push "$src/panel_bridge.py" "$src/install-termux.sh" /sdcard/panel_bridge/ >/dev/null || { err "adb push failed"; return 1; }
+ok "Обновление запущено в Termux на панели (настройки и пароль не меняются)"	ok "Update started in Termux on the panel (settings and password are unchanged)"
+echo "  Если команда не напечаталась, наберите в Termux: bash /sdcard/panel_bridge/install-termux.sh --update"	echo "  If the command was not typed, type in Termux: bash /sdcard/panel_bridge/install-termux.sh --update"
+echo "  5) Обновить мост (только программа, настройки сохраняются)"	echo "  5) Update the bridge (program only, settings are kept)"

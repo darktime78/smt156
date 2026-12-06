@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/python
-# panel_bridge.py v3 — MQTT bridge for the ELC SMT156 (rk3566_t), runs in Termux on the panel.
+# panel_bridge.py v3.1 — MQTT bridge for the ELC SMT156 (rk3566_t), runs in Termux on the panel.
 # Based on the vendor documentation (android13 Smart Home Interface Call):
 #   /dev/gpio_control: GPIO0 = IO-1, GPIO1 = IO-2, GPIO2 = relay 2 (IN2), GPIO3 = relay 1 (IN1)
 #   ioctl: write 0x40000000|value, read 0x80000000, argument — pointer to int gpio
@@ -68,7 +68,8 @@ def key(n):
 def find_input(keywords):
     """{keyword: /dev/input/eventN} by input device name."""
     name, found = "", {}
-    with open("/proc/bus/input/devices") as f:
+    # device names may contain non-UTF-8 bytes (seen on SMT156) — decode leniently
+    with open("/proc/bus/input/devices", encoding="utf-8", errors="replace") as f:
         for line in f:
             if line.startswith("N: Name="):
                 name = line.split("=", 1)[1].strip().strip('"').lower()
@@ -140,6 +141,16 @@ def io_loop(client):
 
 
 def input_loop(client):
+    while True:                  # never let one error stop IR/climate for good
+        try:
+            _input_loop(client)
+            return               # nothing to read (no devices or no access)
+        except Exception as e:
+            print(f"input_loop error: {e!r}, retry in 30 s")
+            time.sleep(30)
+
+
+def _input_loop(client):
     wanted = (["pwm"] if ENABLE_IR else []) + (["sun-ths", "sun-hum"] if ENABLE_CLIMATE else [])
     fds = {}
     for k, path in find_input(wanted).items():

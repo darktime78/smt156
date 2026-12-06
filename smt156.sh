@@ -20,7 +20,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="2.8"
+VERSION="2.9"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -2070,6 +2070,20 @@ The bridge starts by itself after a panel reboot (Termux:Boot). Check which rela
 EOF
 }
 
+bridge_update() { # update panel_bridge.py only, the settings on the panel stay
+  local src; src=$(bridge_src) || { err "No bridge/panel_bridge.py next to the script — download the whole repository."; return 1; }
+  connect_panel || return
+  detect_root
+  a shell mkdir -p /sdcard/panel_bridge >/dev/null
+  a push "$src/panel_bridge.py" "$src/install-termux.sh" /sdcard/panel_bridge/ >/dev/null || { err "adb push failed"; return 1; }
+  ash input keyevent 224 >/dev/null 2>&1
+  ash am start -n com.termux/.app.TermuxActivity >/dev/null 2>&1; sleep 4
+  ash input text 'bash%s/sdcard/panel_bridge/install-termux.sh%s--update'; ash input keyevent 66
+  ok "Update started in Termux on the panel (settings and password are unchanged)"
+  echo "  If the command was not typed, type in Termux: bash /sdcard/panel_bridge/install-termux.sh --update"
+  sleep 15; [[ "$ROOT" != none ]] && bridge_status
+}
+
 bridge_status() {
   connect_panel || return
   detect_root
@@ -2098,9 +2112,11 @@ menu_bridge() {
   echo "  2) Status and log"
   echo "  3) Open access to the IR receiver and climate sensor (after every reboot, needs root)"
   echo "  4) Remove"
+  echo "  5) Update the bridge (program only, settings are kept)"
   echo "  0) Back"
   case "$(ask "Choice" 1)" in
     1) bridge_install ;;
+    5) bridge_update ;;
     2) bridge_status ;;
     3) connect_panel && { detect_root; bridge_input_access; } ;;
     4) bridge_remove ;;

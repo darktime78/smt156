@@ -2,13 +2,18 @@
 # install-termux.sh — installs panel_bridge in Termux on the panel (run inside Termux).
 # smt156.sh (menu 7) copies this file, panel_bridge.py and panel_bridge.json to /sdcard/panel_bridge/
 # and types «bash /sdcard/panel_bridge/install-termux.sh» into Termux.
+# --update: only replace panel_bridge.py (and the json if present) and restart; no pkg/pip.
 set -e
 SRC=/sdcard/panel_bridge
 DST="$HOME/panel_bridge"
-echo "== panel_bridge: installing Python and paho-mqtt"
-yes | pkg update -y >/dev/null 2>&1 || true
-pkg install -y python
-pip install --disable-pip-version-check -q "paho-mqtt>=2"
+if [ "${1:-}" = "--update" ]; then
+  echo "== panel_bridge: updating the bridge file only (settings are kept)"
+else
+  echo "== panel_bridge: installing Python and paho-mqtt"
+  yes | pkg update -y >/dev/null 2>&1 || true
+  pkg install -y python
+  pip install --disable-pip-version-check -q "paho-mqtt>=2"
+fi
 mkdir -p "$DST" "$HOME/.termux/boot"
 cp -f "$SRC/panel_bridge.py" "$DST/"
 [ -f "$SRC/panel_bridge.json" ] && cp -f "$SRC/panel_bridge.json" "$DST/" && chmod 600 "$DST/panel_bridge.json"

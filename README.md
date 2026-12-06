@@ -317,7 +317,7 @@ The safest order: item 5 (backup and profile) → photograph the radio module ma
 
 **IR and climate.** The bridge needs read access to `/dev/input/eventN` of the IR receiver and the climate sensor. Without it relays and IO work, IR and climate do not. With root, menu 7 → 3 opens access, but only until the panel reboots. Enable temperature and humidity only if Panel Assistant does not provide them: two sources would conflict.
 
-**Check and remove:** menu 7 → 2 — process, autostart and the last log lines (`~/panel_bridge/panel_bridge.log`); menu 7 → 4 — remove the bridge, then delete the device in HA's MQTT integration.
+**Check and remove:** menu 7 → 2 — process, autostart and the last log lines (`~/panel_bridge/panel_bridge.log`); menu 7 → 4 — remove the bridge, then delete the device in HA's MQTT integration; menu 7 → 5 — update only the bridge program (settings and password on the panel are kept).
 
 ## 5. The `smt156.sh` service script
 

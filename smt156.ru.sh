@@ -20,7 +20,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="2.8"
+VERSION="2.9"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- язык интерфейса: --lang ru|en, SMT156_LANG или локаль системы ($LANG)
 THIS_LANG=ru
@@ -2070,6 +2070,20 @@ PYJ
 EOF
 }
 
+bridge_update() { # обновить только panel_bridge.py, настройки на панели остаются
+  local src; src=$(bridge_src) || { err "Нет bridge/panel_bridge.py рядом со скриптом — скачайте репозиторий целиком."; return 1; }
+  connect_panel || return
+  detect_root
+  a shell mkdir -p /sdcard/panel_bridge >/dev/null
+  a push "$src/panel_bridge.py" "$src/install-termux.sh" /sdcard/panel_bridge/ >/dev/null || { err "adb push не удался"; return 1; }
+  ash input keyevent 224 >/dev/null 2>&1
+  ash am start -n com.termux/.app.TermuxActivity >/dev/null 2>&1; sleep 4
+  ash input text 'bash%s/sdcard/panel_bridge/install-termux.sh%s--update'; ash input keyevent 66
+  ok "Обновление запущено в Termux на панели (настройки и пароль не меняются)"
+  echo "  Если команда не напечаталась, наберите в Termux: bash /sdcard/panel_bridge/install-termux.sh --update"
+  sleep 15; [[ "$ROOT" != none ]] && bridge_status
+}
+
 bridge_status() {
   connect_panel || return
   detect_root
@@ -2098,9 +2112,11 @@ menu_bridge() {
   echo "  2) Состояние и лог"
   echo "  3) Открыть доступ к ИК-приёмнику и датчику климата (после каждой перезагрузки, нужен root)"
   echo "  4) Удалить"
+  echo "  5) Обновить мост (только программа, настройки сохраняются)"
   echo "  0) Назад"
   case "$(ask "Выбор" 1)" in
     1) bridge_install ;;
+    5) bridge_update ;;
     2) bridge_status ;;
     3) connect_panel && { detect_root; bridge_input_access; } ;;
     4) bridge_remove ;;

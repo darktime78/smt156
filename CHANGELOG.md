@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 2.9 — 2026-12-06
+- EN: panel_bridge 3.1: fix UnicodeDecodeError on non-UTF-8 input device names in /proc/bus/input/devices (seen on SMT156); the IR/climate thread restarts after errors instead of dying. Menu 7 → 5 and `install-termux.sh --update`: update only the bridge program, keeping settings.
+- RU: panel_bridge 3.1: исправлена ошибка UnicodeDecodeError из-за имён устройств ввода не в UTF-8 в /proc/bus/input/devices (встречается на SMT156); поток ИК/климата перезапускается после ошибок, а не останавливается. Меню 7 → 5 и `install-termux.sh --update`: обновить только программу моста с сохранением настроек.
+
 ## 2.8 — 2026-12-06
 - EN: APK install: on INSTALL_FAILED_VERIFICATION_FAILURE/TIMEOUT the script lists the package verifiers, offers to turn off ADB install verification (verifier_verify_adb_installs=0, package_verifier_enable=0) and retries (also for F-Droid downloads); menu 8 → 6 turns it back on; a hint if the firmware still refuses.
 - RU: Установка APK: при INSTALL_FAILED_VERIFICATION_FAILURE/TIMEOUT скрипт показывает верификаторы пакетов, предлагает отключить проверку установок через ADB (verifier_verify_adb_installs=0, package_verifier_enable=0) и повторяет установку (в том числе из F-Droid); меню 8 → 6 включает проверку обратно; подсказка, если прошивка всё равно запрещает.
