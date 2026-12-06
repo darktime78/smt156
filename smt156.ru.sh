@@ -20,7 +20,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="3.0"
+VERSION="3.1"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- язык интерфейса: --lang ru|en, SMT156_LANG или локаль системы ($LANG)
 THIS_LANG=ru
@@ -2268,6 +2268,35 @@ apk_uninstall() {
   a uninstall "$sel" 2>&1 | grep -q Success && ok "Удалён $sel" || err "Не удалось удалить $sel"
 }
 
+webview_info() { # текущий WebView и допустимые варианты
+  local d; d=$(ash dumpsys webviewupdate 2>/dev/null)
+  echo "Текущий WebView: $(grep -m1 -i 'Current WebView package' <<<"$d" | sed -E 's/.*\): *//; s/.*package: *//')"
+  echo "Варианты WebView в этой прошивке:"
+  grep -iE 'Valid package|Invalid package|is installed|Package name' <<<"$d" | sed 's/^ */    /' | head -12
+}
+
+webview_update() {
+  connect_panel || return
+  say "WebView: обновление"
+  webview_info
+  cat <<'EOF'
+
+Новую версию Google WebView скачайте на ПК, например с APKMirror: пакет com.google.android.webview,
+вариант «arm64-v8a + armeabi-v7a», «Android 10+» или «Android 12L+», nodpi (.apk или .apkm).
+Подпись должна совпадать с установленным WebView — иначе Android откажет (INSTALL_FAILED_UPDATE_INCOMPATIBLE).
+EOF
+  local f; f=$(ask "Путь к файлу WebView (.apk/.apkm) или пусто — только выбрать реализацию")
+  if [[ -n "$f" ]]; then
+    f="${f/#\~/$HOME}"; [[ -e "$f" ]] || { err "Не найдено: $f"; return 1; }
+    APK_FLAGS=(-r); apk_install_one "$f" || return 1
+  fi
+  local pkg; pkg=$(ask "Какой пакет сделать WebView" "com.google.android.webview")
+  ash cmd webviewupdate set-webview-implementation "$pkg" 2>&1 | sed 's/^/  /'
+  webview_info
+  local pa; pa=$(ash pm list packages | grep -iE "$PA_PATTERN" | head -1 | cut -d: -f2)
+  [[ -n "$pa" ]] && yes_no "Перезапустить Panel Assistant ($pa), чтобы он взял новый WebView?" && { ash am force-stop "$pa"; ash monkey -p "$pa" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; ok "Panel Assistant перезапущен"; }
+}
+
 menu_apk() {
   echo "${B}8. Установка APK${N}"
   echo "  1) Установить с ПК: файл .apk / .apks / .xapk / .apkm или папку с APK"
@@ -2276,6 +2305,7 @@ menu_apk() {
   echo "  4) Удалить приложение"
   echo "  5) Список установленных приложений"
   echo "  6) Снова включить проверку установок через ADB (если отключали)"
+  echo "  7) WebView: текущая версия, обновление из файла, выбор реализации"
   echo "  0) Назад"
   case "$(ask "Выбор" 1)" in
     1) apk_install_files ;;
@@ -2284,6 +2314,7 @@ menu_apk() {
     4) apk_uninstall ;;
     5) apk_list ;;
     6) apk_verify_restore ;;
+    7) webview_update ;;
     *) return ;;
   esac
 }

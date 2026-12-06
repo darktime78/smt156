@@ -867,3 +867,15 @@ echo "  Если команда не напечаталась, наберите 
 echo "  5) Обновить мост (только программа, настройки сохраняются)"	echo "  5) Update the bridge (program only, settings are kept)"
 echo "Версия на панели: $(rsh "grep -m1 -o '^VERSION = \"[0-9.]*' $TERMUX_HOME/panel_bridge/panel_bridge.py 2>/dev/null" | grep -o '[0-9.]*$' || echo 'старше 3.2')"	echo "Version on the panel: $(rsh "grep -m1 -o '^VERSION = \"[0-9.]*' $TERMUX_HOME/panel_bridge/panel_bridge.py 2>/dev/null" | grep -o '[0-9.]*$' || echo 'older than 3.2')"
 echo "Лог после последнего запуска:"	echo "Log since the last start:"
+webview_info() { # текущий WebView и допустимые варианты	webview_info() { # current WebView and the allowed options
+echo "Текущий WebView: $(grep -m1 -i 'Current WebView package' <<<"$d" | sed -E 's/.*\): *//; s/.*package: *//')"	echo "Current WebView: $(grep -m1 -i 'Current WebView package' <<<"$d" | sed -E 's/.*\): *//; s/.*package: *//')"
+echo "Варианты WebView в этой прошивке:"	echo "WebView options in this firmware:"
+say "WebView: обновление"	say "WebView: update"
+Новую версию Google WebView скачайте на ПК, например с APKMirror: пакет com.google.android.webview,	Download a new Google WebView to the PC, e.g. from APKMirror: package com.google.android.webview,
+вариант «arm64-v8a + armeabi-v7a», «Android 10+» или «Android 12L+», nodpi (.apk или .apkm).	variant «arm64-v8a + armeabi-v7a», «Android 10+» or «Android 12L+», nodpi (.apk or .apkm).
+Подпись должна совпадать с установленным WebView — иначе Android откажет (INSTALL_FAILED_UPDATE_INCOMPATIBLE).	The signature must match the installed WebView — otherwise Android refuses (INSTALL_FAILED_UPDATE_INCOMPATIBLE).
+local f; f=$(ask "Путь к файлу WebView (.apk/.apkm) или пусто — только выбрать реализацию")	local f; f=$(ask "Path to the WebView file (.apk/.apkm) or empty — only choose the implementation")
+f="${f/#\~/$HOME}"; [[ -e "$f" ]] || { err "Не найдено: $f"; return 1; }	f="${f/#\~/$HOME}"; [[ -e "$f" ]] || { err "Not found: $f"; return 1; }
+local pkg; pkg=$(ask "Какой пакет сделать WebView" "com.google.android.webview")	local pkg; pkg=$(ask "Which package to use as WebView" "com.google.android.webview")
+[[ -n "$pa" ]] && yes_no "Перезапустить Panel Assistant ($pa), чтобы он взял новый WebView?" && { ash am force-stop "$pa"; ash monkey -p "$pa" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; ok "Panel Assistant перезапущен"; }	[[ -n "$pa" ]] && yes_no "Restart Panel Assistant ($pa) so it picks up the new WebView?" && { ash am force-stop "$pa"; ash monkey -p "$pa" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; ok "Panel Assistant restarted"; }
+echo "  7) WebView: текущая версия, обновление из файла, выбор реализации"	echo "  7) WebView: current version, update from a file, choose the implementation"

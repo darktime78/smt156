@@ -401,6 +401,8 @@ bash -n smt156.sh
 | 8 → 3 | Downloads any packages from F-Droid by name (e.g. `com.termux.api`) and installs them |
 | 8 → 4 | Removes a third-party app (Panel Assistant — via menu 2 → 1) |
 | 8 → 5 | Lists third-party apps with versions |
+| 8 → 6 | Turns ADB install verification back on |
+| 8 → 7 | WebView: shows the current version and the allowed implementations, installs a new Google WebView from a file (`com.google.android.webview`, variant arm64-v8a + armeabi-v7a, Android 10+ or 12L+; the signature must match the installed one), selects the implementation and restarts Panel Assistant |
 
 Without the menu: `./smt156.sh apk file1.apk folder/ bundle.apks`. The script explains install errors: a different signature (remove the old version), a downgrade (offers `-d`), a build for another CPU (the panel needs `arm64-v8a` or `armeabi-v7a`), a too-new Android version, missing parts of a split app. Files downloaded from F-Droid stay in `~/smt156/apk/`.
 

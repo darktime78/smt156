@@ -20,7 +20,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="3.0"
+VERSION="3.1"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -2268,6 +2268,35 @@ apk_uninstall() {
   a uninstall "$sel" 2>&1 | grep -q Success && ok "Removed $sel" || err "Could not remove $sel"
 }
 
+webview_info() { # current WebView and the allowed options
+  local d; d=$(ash dumpsys webviewupdate 2>/dev/null)
+  echo "Current WebView: $(grep -m1 -i 'Current WebView package' <<<"$d" | sed -E 's/.*\): *//; s/.*package: *//')"
+  echo "WebView options in this firmware:"
+  grep -iE 'Valid package|Invalid package|is installed|Package name' <<<"$d" | sed 's/^ */    /' | head -12
+}
+
+webview_update() {
+  connect_panel || return
+  say "WebView: update"
+  webview_info
+  cat <<'EOF'
+
+Download a new Google WebView to the PC, e.g. from APKMirror: package com.google.android.webview,
+variant «arm64-v8a + armeabi-v7a», «Android 10+» or «Android 12L+», nodpi (.apk or .apkm).
+The signature must match the installed WebView — otherwise Android refuses (INSTALL_FAILED_UPDATE_INCOMPATIBLE).
+EOF
+  local f; f=$(ask "Path to the WebView file (.apk/.apkm) or empty — only choose the implementation")
+  if [[ -n "$f" ]]; then
+    f="${f/#\~/$HOME}"; [[ -e "$f" ]] || { err "Not found: $f"; return 1; }
+    APK_FLAGS=(-r); apk_install_one "$f" || return 1
+  fi
+  local pkg; pkg=$(ask "Which package to use as WebView" "com.google.android.webview")
+  ash cmd webviewupdate set-webview-implementation "$pkg" 2>&1 | sed 's/^/  /'
+  webview_info
+  local pa; pa=$(ash pm list packages | grep -iE "$PA_PATTERN" | head -1 | cut -d: -f2)
+  [[ -n "$pa" ]] && yes_no "Restart Panel Assistant ($pa) so it picks up the new WebView?" && { ash am force-stop "$pa"; ash monkey -p "$pa" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; ok "Panel Assistant restarted"; }
+}
+
 menu_apk() {
   echo "${B}8. APK installation${N}"
   echo "  1) Install from the PC: a .apk / .apks / .xapk / .apkm file or a folder with APKs"
@@ -2276,6 +2305,7 @@ menu_apk() {
   echo "  4) Remove an app"
   echo "  5) List installed apps"
   echo "  6) Turn verification of installs over ADB back on (if it was turned off)"
+  echo "  7) WebView: current version, update from a file, choose the implementation"
   echo "  0) Back"
   case "$(ask "Choice" 1)" in
     1) apk_install_files ;;
@@ -2284,6 +2314,7 @@ menu_apk() {
     4) apk_uninstall ;;
     5) apk_list ;;
     6) apk_verify_restore ;;
+    7) webview_update ;;
     *) return ;;
   esac
 }

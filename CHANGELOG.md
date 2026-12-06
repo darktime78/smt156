@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 3.1 — 2026-12-06
+- EN: Menu 8 → 7 — WebView: current provider and allowed packages (dumpsys webviewupdate), install a newer Google WebView from a .apk/.apkm, set-webview-implementation, restart Panel Assistant.
+- RU: Меню 8 → 7 — WebView: текущая реализация и допустимые пакеты (dumpsys webviewupdate), установка новой версии Google WebView из .apk/.apkm, set-webview-implementation, перезапуск Panel Assistant.
+
 ## 3.0 — 2026-12-06
 - EN: panel_bridge 3.2 prints its version at start; the autostart writes a «===== date start» marker and runs Python unbuffered; menu 7 → 2 shows the bridge version on the panel and only the log since the last start (old errors no longer look current).
 - RU: panel_bridge 3.2 пишет версию при запуске; автозапуск ставит в лог отметку «===== дата start» и запускает Python без буферизации; меню 7 → 2 показывает версию моста на панели и только лог после последнего запуска (старые ошибки больше не выглядят текущими).
