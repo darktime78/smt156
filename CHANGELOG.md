@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 1.5 — 2026-12-06
+- EN: bellows (Zigbee network backup, menu 6 → 5) works on Python 3.14: run through a wrapper that creates the asyncio event loop; hints for common bellows errors; empty backup files are removed.
+- RU: bellows (бэкап сети Zigbee, меню 6 → 5) работает на Python 3.14: запуск через обёртку, создающую цикл событий asyncio; подсказки по типичным ошибкам bellows; пустые файлы бэкапа удаляются.
+
 ## 1.4 — 2026-12-06
 - EN: Backup download progress: bar, percent, downloaded/total, current speed, time left; final line with time and average speed. Works for network/USB ADB backups (whole eMMC, boot0/1, each partition) and for Loader mode (rkdeveloptool rl). Without a terminal (log) — one line every 30 s.
 - RU: Индикатор скачивания бэкапа: полоса, процент, скачано/всего, текущая скорость, оставшееся время; итоговая строка со временем и средней скоростью. Работает для бэкапа по сети/USB через ADB (весь eMMC, boot0/1, каждый раздел) и в режиме Loader (rkdeveloptool rl). Без терминала (лог) — строка раз в 30 с.

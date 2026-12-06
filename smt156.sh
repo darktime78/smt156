@@ -18,7 +18,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="1.4"
+VERSION="1.5"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -1383,6 +1383,24 @@ for a in d.get("assets",[]):
 }
 
 # ------------------------------------------- EFR32 module firmware/parameter backup
+bellows_cli() { # bellows_cli <args> — bellows with a Python 3.14 workaround (get_event_loop() without a loop fails there)
+  local bin py; bin=$(command -v bellows) || return 127
+  py="$(dirname "$(readlink -f "$bin")")/python"                     # python of the pipx environment
+  [[ -x "$py" ]] || py=$(head -1 "$bin" | sed -n 's/^#! *\([^ ]*python[^ ]*\).*/\1/p')
+  [[ -n "$py" && -x "$py" ]] || { bellows "$@"; return; }
+  "$py" -c 'import asyncio, runpy, sys
+asyncio.set_event_loop(asyncio.new_event_loop())   # Python 3.14+: no implicit event loop
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")' "$bin" "$@"
+}
+
+bellows_failed() { # bellows_failed <log> — explain common bellows errors
+  grep -q 'no current event loop' "$1" && {
+    warn "bellows does not start on Python $("$(dirname "$(readlink -f "$(command -v bellows)")")/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null) even with the workaround."
+    echo "  Install it on Python 3.13: pipx reinstall --python python3.13 bellows  (python313 from AUR)"; return; }
+  grep -qiE 'timeout|timed out|connection refused|no route' "$1" && warn "No link to the module: check the bridge (menu 6 → 1) and that ZHA is disabled."
+}
+
 zb_latest_profile() { ls -1dt "$ZB_FW_DIR"/module-* 2>/dev/null | head -1; }
 
 zb_fw_backup() { # everything that can be read from the module without opening the panel
@@ -1402,12 +1420,15 @@ zb_fw_backup() { # everything that can be read from the module without opening t
   fi
   if have bellows; then
     local bo=(-d "socket://$ip:$ZB_PORT" -b 115200)
-    bellows --help 2>&1 | grep -q -- '--flow-control' && bo+=(--flow-control software)
-    bellows "${bo[@]}" info   > "$d/bellows-info.txt" 2>&1 && ok "bellows info → bellows-info.txt" || warn "bellows info: see bellows-info.txt"
-    if bellows --help 2>&1 | grep -qE '^\s+backup'; then
-      bellows "${bo[@]}" backup > "$d/zigbee-network-backup.json" 2>"$d/bellows-backup.err" \
+    bellows_cli --help 2>&1 | grep -q -- '--flow-control' && bo+=(--flow-control software)
+    if bellows_cli "${bo[@]}" info > "$d/bellows-info.txt" 2>&1; then ok "bellows info → bellows-info.txt"
+    else warn "bellows info: see bellows-info.txt"; bellows_failed "$d/bellows-info.txt"; fi
+    if bellows_cli --help 2>&1 | grep -qE '^\s+backup'; then
+      bellows_cli "${bo[@]}" backup > "$d/zigbee-network-backup.json" 2>"$d/bellows-backup.err" \
         && [[ -s "$d/zigbee-network-backup.json" ]] && ok "Zigbee network backup → zigbee-network-backup.json (secret: network keys!)" \
-        || warn "Network backup failed (maybe no network is formed on the module) — see bellows-backup.err"
+        || { warn "Network backup failed (maybe no network is formed on the module) — see bellows-backup.err"; bellows_failed "$d/bellows-backup.err"; }
+      [[ -s "$d/zigbee-network-backup.json" ]] || rm -f "$d/zigbee-network-backup.json"
+      [[ -s "$d/bellows-backup.err" ]] || rm -f "$d/bellows-backup.err"
     fi
   else warn "bellows is not installed — skipping the network backup."; fi
 

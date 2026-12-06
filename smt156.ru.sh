@@ -18,7 +18,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="1.4"
+VERSION="1.5"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- язык интерфейса: --lang ru|en, SMT156_LANG или локаль системы ($LANG)
 THIS_LANG=ru
@@ -1383,6 +1383,24 @@ for a in d.get("assets",[]):
 }
 
 # ------------------------------------------- бэкап прошивки/параметров модуля EFR32
+bellows_cli() { # bellows_cli <аргументы> — bellows с обходом Python 3.14 (там get_event_loop() без цикла — ошибка)
+  local bin py; bin=$(command -v bellows) || return 127
+  py="$(dirname "$(readlink -f "$bin")")/python"                     # python окружения pipx
+  [[ -x "$py" ]] || py=$(head -1 "$bin" | sed -n 's/^#! *\([^ ]*python[^ ]*\).*/\1/p')
+  [[ -n "$py" && -x "$py" ]] || { bellows "$@"; return; }
+  "$py" -c 'import asyncio, runpy, sys
+asyncio.set_event_loop(asyncio.new_event_loop())   # Python 3.14+: цикл не создаётся сам
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")' "$bin" "$@"
+}
+
+bellows_failed() { # bellows_failed <лог> — объяснить типичные ошибки bellows
+  grep -q 'no current event loop' "$1" && {
+    warn "bellows не запускается на Python $("$(dirname "$(readlink -f "$(command -v bellows)")")/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null) даже с обходом."
+    echo "  Поставьте его на Python 3.13: pipx reinstall --python python3.13 bellows  (python313 из AUR)"; return; }
+  grep -qiE 'timeout|timed out|connection refused|no route' "$1" && warn "Нет связи с модулем: проверьте мост (меню 6 → 1) и что ZHA отключена."
+}
+
 zb_latest_profile() { ls -1dt "$ZB_FW_DIR"/module-* 2>/dev/null | head -1; }
 
 zb_fw_backup() { # всё, что можно снять с модуля без вскрытия панели
@@ -1402,12 +1420,15 @@ zb_fw_backup() { # всё, что можно снять с модуля без �
   fi
   if have bellows; then
     local bo=(-d "socket://$ip:$ZB_PORT" -b 115200)
-    bellows --help 2>&1 | grep -q -- '--flow-control' && bo+=(--flow-control software)
-    bellows "${bo[@]}" info   > "$d/bellows-info.txt" 2>&1 && ok "bellows info → bellows-info.txt" || warn "bellows info: см. bellows-info.txt"
-    if bellows --help 2>&1 | grep -qE '^\s+backup'; then
-      bellows "${bo[@]}" backup > "$d/zigbee-network-backup.json" 2>"$d/bellows-backup.err" \
+    bellows_cli --help 2>&1 | grep -q -- '--flow-control' && bo+=(--flow-control software)
+    if bellows_cli "${bo[@]}" info > "$d/bellows-info.txt" 2>&1; then ok "bellows info → bellows-info.txt"
+    else warn "bellows info: см. bellows-info.txt"; bellows_failed "$d/bellows-info.txt"; fi
+    if bellows_cli --help 2>&1 | grep -qE '^\s+backup'; then
+      bellows_cli "${bo[@]}" backup > "$d/zigbee-network-backup.json" 2>"$d/bellows-backup.err" \
         && [[ -s "$d/zigbee-network-backup.json" ]] && ok "Бэкап сети Zigbee → zigbee-network-backup.json (секретно: ключи сети!)" \
-        || warn "Бэкап сети не получился (возможно, сеть на модуле не создана) — см. bellows-backup.err"
+        || { warn "Бэкап сети не получился (возможно, сеть на модуле не создана) — см. bellows-backup.err"; bellows_failed "$d/bellows-backup.err"; }
+      [[ -s "$d/zigbee-network-backup.json" ]] || rm -f "$d/zigbee-network-backup.json"
+      [[ -s "$d/bellows-backup.err" ]] || rm -f "$d/bellows-backup.err"
     fi
   else warn "bellows не установлен — пропускаю бэкап сети."; fi
 

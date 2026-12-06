@@ -577,3 +577,12 @@ run_watch() { # run_watch <файл> <всего байт> <подпись> <л�
 || { echo >&2; err "Ошибка чтения (лог: $d/rkdeveloptool-rl.log)"; return 1; }	|| { echo >&2; err "Read error (log: $d/rkdeveloptool-rl.log)"; return 1; }
 elif (( b >= 1024 )); then printf '%d КиБ' $((b/1024))	elif (( b >= 1024 )); then printf '%d KiB' $((b/1024))
 else printf '%d Б' "$b"; fi	else printf '%d B' "$b"; fi
+bellows_cli() { # bellows_cli <аргументы> — bellows с обходом Python 3.14 (там get_event_loop() без цикла — ошибка)	bellows_cli() { # bellows_cli <args> — bellows with a Python 3.14 workaround (get_event_loop() without a loop fails there)
+py="$(dirname "$(readlink -f "$bin")")/python"                     # python окружения pipx	py="$(dirname "$(readlink -f "$bin")")/python"                     # python of the pipx environment
+asyncio.set_event_loop(asyncio.new_event_loop())   # Python 3.14+: цикл не создаётся сам	asyncio.set_event_loop(asyncio.new_event_loop())   # Python 3.14+: no implicit event loop
+bellows_failed() { # bellows_failed <лог> — объяснить типичные ошибки bellows	bellows_failed() { # bellows_failed <log> — explain common bellows errors
+warn "bellows не запускается на Python $("$(dirname "$(readlink -f "$(command -v bellows)")")/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null) даже с обходом."	warn "bellows does not start on Python $("$(dirname "$(readlink -f "$(command -v bellows)")")/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null) even with the workaround."
+echo "  Поставьте его на Python 3.13: pipx reinstall --python python3.13 bellows  (python313 из AUR)"; return; }	echo "  Install it on Python 3.13: pipx reinstall --python python3.13 bellows  (python313 from AUR)"; return; }
+grep -qiE 'timeout|timed out|connection refused|no route' "$1" && warn "Нет связи с модулем: проверьте мост (меню 6 → 1) и что ZHA отключена."	grep -qiE 'timeout|timed out|connection refused|no route' "$1" && warn "No link to the module: check the bridge (menu 6 → 1) and that ZHA is disabled."
+else warn "bellows info: см. bellows-info.txt"; bellows_failed "$d/bellows-info.txt"; fi	else warn "bellows info: see bellows-info.txt"; bellows_failed "$d/bellows-info.txt"; fi
+|| { warn "Бэкап сети не получился (возможно, сеть на модуле не создана) — см. bellows-backup.err"; bellows_failed "$d/bellows-backup.err"; }	|| { warn "Network backup failed (maybe no network is formed on the module) — see bellows-backup.err"; bellows_failed "$d/bellows-backup.err"; }

@@ -227,6 +227,7 @@ data:
 | CTUNE (подстройка кварца) | 140 |
 | TX power mode | 0 |
 | Таблицы стека | PACKET_BUFFER_COUNT 250, NEIGHBOR_TABLE_SIZE 16, SOURCE_ROUTE_TABLE_SIZE 7, KEY_TABLE_SIZE 12, MAX_END_DEVICE_CHILDREN 32 |
+| EUI64 | префикс `84:27:12` — OUI Silicon Laboratories, то есть заводской EUI чипа (не переписан производителем панели) |
 | Загрузчик Gecko | при опросе не ответил — это нормально, пока работает приложение |
 | Чип и выводы UART/RF | неизвестны — по маркировке модуля или из дампа SWD |
 
@@ -239,6 +240,8 @@ commander readmem --device <чип> --region @userdata  --outfile efr32-userdata
 openocd -f interface/cmsis-dap.cfg -f target/efm32s2.cfg -c "init; dump_image efr32-full.bin 0x0 0x100000; exit"
 ```
 Размер берите по объёму флеш-памяти чипа. Если в чипе включена защита от отладки, чтение не получится. Такой дамп возвращает модуль один в один, включая загрузчик и токены (EUI64, CTUNE).
+
+**bellows и Python 3.14.** В Python 3.14 `asyncio.get_event_loop()` больше не создаёт цикл событий сам, и `bellows` из pipx падает с `RuntimeError: There is no current event loop`. Скрипт (с версии 1.5) запускает bellows через обёртку, которая заранее создаёт цикл. Если ошибка останется: `pipx reinstall --python python3.13 bellows`.
 
 Перед прошивкой отключите интеграцию ZHA в HA, иначе она переподключится посреди записи.
 

@@ -227,6 +227,7 @@ Flashing goes through the bridge (menu 6 → 2) with `universal-silabs-flasher` 
 | CTUNE (crystal tuning) | 140 |
 | TX power mode | 0 |
 | Stack tables | PACKET_BUFFER_COUNT 250, NEIGHBOR_TABLE_SIZE 16, SOURCE_ROUTE_TABLE_SIZE 7, KEY_TABLE_SIZE 12, MAX_END_DEVICE_CHILDREN 32 |
+| EUI64 | prefix `84:27:12` — a Silicon Laboratories OUI, i.e. the chip's factory EUI (not rewritten by the panel maker) |
 | Gecko bootloader | did not answer the probe — normal while the application is running |
 | Chip and UART/RF pins | unknown — from the module marking or an SWD dump |
 
@@ -239,6 +240,8 @@ commander readmem --device <chip> --region @userdata  --outfile efr32-userdata.b
 openocd -f interface/cmsis-dap.cfg -f target/efm32s2.cfg -c "init; dump_image efr32-full.bin 0x0 0x100000; exit"
 ```
 Take the size from the chip's flash size. If debug lock is enabled on the chip, reading will fail. Such a dump restores the module one-to-one, including the bootloader and tokens (EUI64, CTUNE).
+
+**bellows and Python 3.14.** In Python 3.14 `asyncio.get_event_loop()` no longer creates an event loop implicitly, and `bellows` from pipx fails with `RuntimeError: There is no current event loop`. Since version 1.5 the script runs bellows through a wrapper that creates the loop first. If the error persists: `pipx reinstall --python python3.13 bellows`.
 
 Disable the ZHA integration in HA before flashing, otherwise it will reconnect in the middle of writing.
 
