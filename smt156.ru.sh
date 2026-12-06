@@ -18,7 +18,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="1.7"
+VERSION="1.8"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- язык интерфейса: --lang ru|en, SMT156_LANG или локаль системы ($LANG)
 THIS_LANG=ru
@@ -75,7 +75,7 @@ EOF
 a()   { adb -s "$SERIAL" "$@"; }
 ash() { adb -s "$SERIAL" shell "$@" 2>/dev/null | tr -d '\r'; }
 
-adb_alive() { [[ -n "$SERIAL" ]] && [[ "$(adb -s "$SERIAL" get-state 2>/dev/null)" == "device" ]]; }
+adb_alive() { [[ -n "$SERIAL" ]] && [[ "$(timeout 10 adb -s "$SERIAL" get-state 2>/dev/null)" == "device" ]]; }
 
 connect_usb() {
   say "Подключение по USB"
@@ -285,8 +285,11 @@ to_loader() {
   if rk_present; then ok "Панель уже в режиме Loader/MaskROM: $(rk_usb)"
   else
     say "Перевожу панель в режим Loader (USB-кабель должен быть подключён к ПК)"
-    if adb_alive; then a reboot loader >/dev/null 2>&1
-    else connect_panel usb && a reboot loader >/dev/null 2>&1; fi
+    adb_alive || connect_panel || { rk_help; return 1; }
+    [[ "$LINK" == net ]] && echo "  Панель подключена по сети: для Loader нужен ещё и USB-кабель от панели к ПК."
+    # по сети adb reboot иногда не возвращается — ограничиваем время, команда уже отправлена
+    timeout 15 adb -s "$SERIAL" reboot loader >/dev/null 2>&1
+    echo "  Команда перезагрузки в Loader отправлена, жду устройство Rockchip на USB…"
     SERIAL=""; LINK=""; ROOT=""
     wait_loader || return 1
   fi

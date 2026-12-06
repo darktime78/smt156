@@ -18,7 +18,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="1.7"
+VERSION="1.8"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -75,7 +75,7 @@ EOF
 a()   { adb -s "$SERIAL" "$@"; }
 ash() { adb -s "$SERIAL" shell "$@" 2>/dev/null | tr -d '\r'; }
 
-adb_alive() { [[ -n "$SERIAL" ]] && [[ "$(adb -s "$SERIAL" get-state 2>/dev/null)" == "device" ]]; }
+adb_alive() { [[ -n "$SERIAL" ]] && [[ "$(timeout 10 adb -s "$SERIAL" get-state 2>/dev/null)" == "device" ]]; }
 
 connect_usb() {
   say "USB connection"
@@ -285,8 +285,11 @@ to_loader() {
   if rk_present; then ok "Panel is already in Loader/MaskROM mode: $(rk_usb)"
   else
     say "Switching the panel to Loader mode (USB cable must be connected to the PC)"
-    if adb_alive; then a reboot loader >/dev/null 2>&1
-    else connect_panel usb && a reboot loader >/dev/null 2>&1; fi
+    adb_alive || connect_panel || { rk_help; return 1; }
+    [[ "$LINK" == net ]] && echo "  The panel is connected over the network: Loader also needs a USB cable from the panel to the PC."
+    # over the network adb reboot sometimes never returns — limit the time, the command is already sent
+    timeout 15 adb -s "$SERIAL" reboot loader >/dev/null 2>&1
+    echo "  Reboot-to-Loader command sent, waiting for a Rockchip device on USB…"
     SERIAL=""; LINK=""; ROOT=""
     wait_loader || return 1
   fi

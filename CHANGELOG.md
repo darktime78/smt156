@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 1.8 — 2026-12-06
+- EN: "Switching the panel to Loader mode" no longer hangs: `adb reboot loader` (often stuck over network ADB) and `adb get-state` are time-limited; a reminder that Loader also needs a USB cable when the panel is connected over the network.
+- RU: «Перевожу панель в режим Loader» больше не зависает: `adb reboot loader` (по сетевому ADB часто не возвращается) и `adb get-state` ограничены по времени; напоминание, что для Loader при подключении по сети нужен и USB-кабель.
+
 ## 1.7 — 2026-12-06
 - EN: Fix: Loader detection. rkdeveloptool prints "… LocationID=303 Loader" (no "Mode="), so the script never saw the panel in Loader. Detection now accepts both formats and falls back to lsusb (2207:xxxx); if only lsusb sees the panel, the script checks rkdeveloptool under sudo and offers the udev rule.
 - RU: Исправлено определение режима Loader. rkdeveloptool пишет «… LocationID=303 Loader» (без «Mode=»), поэтому скрипт не замечал панель в Loader. Теперь понимаются оба формата, есть запасная проверка через lsusb (2207:xxxx); если панель видит только lsusb, скрипт проверяет rkdeveloptool через sudo и предлагает правило udev.

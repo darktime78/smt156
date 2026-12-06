@@ -646,3 +646,6 @@ rk_present() { [[ -n "$(rk_mode)" || -n "$(rk_usb)" ]]; } # панель на US
 if rk_present; then ok "Rockchip на USB: $(rk ld 2>/dev/null | head -1 || true) $(rk_usb)"; return 0; fi	if rk_present; then ok "Rockchip on USB: $(rk ld 2>/dev/null | head -1 || true) $(rk_usb)"; return 0; fi
 if rk_present; then ok "Панель уже в режиме Loader/MaskROM: $(rk_usb)"	if rk_present; then ok "Panel is already in Loader/MaskROM mode: $(rk_usb)"
 ok "Панель уже в режиме Loader/MaskROM — лёгкий бэкап через ADB пропускаю"; mkdir -p "$d"	ok "Panel is already in Loader/MaskROM mode — skipping the light ADB backup"; mkdir -p "$d"
+[[ "$LINK" == net ]] && echo "  Панель подключена по сети: для Loader нужен ещё и USB-кабель от панели к ПК."	[[ "$LINK" == net ]] && echo "  The panel is connected over the network: Loader also needs a USB cable from the panel to the PC."
+# по сети adb reboot иногда не возвращается — ограничиваем время, команда уже отправлена	# over the network adb reboot sometimes never returns — limit the time, the command is already sent
+echo "  Команда перезагрузки в Loader отправлена, жду устройство Rockchip на USB…"	echo "  Reboot-to-Loader command sent, waiting for a Rockchip device on USB…"
