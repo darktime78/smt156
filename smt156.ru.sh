@@ -18,7 +18,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="2.0"
+VERSION="2.1"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- язык интерфейса: --lang ru|en, SMT156_LANG или локаль системы ($LANG)
 THIS_LANG=ru
@@ -856,24 +856,29 @@ fw_check() {
   esac
   [[ -d "$FW_OUT/out" ]] || { err "Распаковка не удалась"; return 1; }
   ls -lh "$FW_OUT/out/Image" 2>/dev/null | sed 's/^/    /'
-  say "Проверка соответствия SMT156"
-  local ids; ids=$(grep -a -o -h 'ZX-SMT[A-Za-z0-9._-]*' "$FW_OUT"/out/Image/*.img 2>/dev/null | sort -u | head -5)
-  echo "Строки сборки в прошивке: ${ids:-не найдены (раздел сжат?)}"
-  local cur=""
-  for f in "$(latest_backup)/getprop.txt" "$WORKDIR/diag-latest/getprop.txt"; do
-    [[ -f "$f" ]] && cur=$(grep -m1 'ro.build.display.id' "$f") && break
-  done
-  echo "Текущая прошивка панели (из бэкапа): ${cur:-нет данных}"
-  local cur_rev fw_rev
-  cur_rev=$(grep -oE 'ZX-SMT156-R[0-9]+V[0-9.]+[A-Z]?' <<<"$cur" | head -1)
-  fw_rev=$(grep -oE 'ZX-SMT156-R[0-9]+V[0-9.]+[A-Z]?' <<<"$ids" | sort -u | head -1)
-  if [[ -n "$cur_rev" && -n "$fw_rev" && "$cur_rev" != "$fw_rev" ]]; then
-    warn "Ревизия платы отличается: панель $cur_rev, прошивка $fw_rev. Уточните у продавца совместимость!"
-    yes_no "Всё равно продолжить?" || return 1
+  echo "Дальше — проверка, что прошивка для SMT156: поиск строки модели во всех образах (с super.img — несколько минут)."
+  if yes_no "Пропустить проверку модели? Только если вы уверены, что файл для SMT156 вашей ревизии"; then
+    warn "Проверка модели пропущена по вашему выбору. Прошивка чужой модели может не загрузиться."
+  else
+    say "Проверка соответствия SMT156"
+    local ids; ids=$(grep -a -o -h 'ZX-SMT[A-Za-z0-9._-]*' "$FW_OUT"/out/Image/*.img 2>/dev/null | sort -u | head -5)
+    echo "Строки сборки в прошивке: ${ids:-не найдены (раздел сжат?)}"
+    local cur=""
+    for f in "$(latest_backup)/getprop.txt" "$WORKDIR/diag-latest/getprop.txt"; do
+      [[ -f "$f" ]] && cur=$(grep -m1 'ro.build.display.id' "$f") && break
+    done
+    echo "Текущая прошивка панели (из бэкапа): ${cur:-нет данных}"
+    local cur_rev fw_rev
+    cur_rev=$(grep -oE 'ZX-SMT156-R[0-9]+V[0-9.]+[A-Z]?' <<<"$cur" | head -1)
+    fw_rev=$(grep -oE 'ZX-SMT156-R[0-9]+V[0-9.]+[A-Z]?' <<<"$ids" | sort -u | head -1)
+    if [[ -n "$cur_rev" && -n "$fw_rev" && "$cur_rev" != "$fw_rev" ]]; then
+      warn "Ревизия платы отличается: панель $cur_rev, прошивка $fw_rev. Уточните у продавца совместимость!"
+      yes_no "Всё равно продолжить?" || return 1
+    fi
+    if grep -q 'ZX-SMT156' <<<"$ids"; then ok "Прошивка для SMT156${fw_rev:+ ($fw_rev)}"
+    elif grep -q 'ZX-SMT' <<<"$ids"; then err "Прошивка для ДРУГОЙ модели: $ids — НЕ прошивайте!"; return 1
+    else warn "Модель не определена — убедитесь у продавца, что файл для SMT156 вашей ревизии."; fi
   fi
-  if grep -q 'ZX-SMT156' <<<"$ids"; then ok "Прошивка для SMT156${fw_rev:+ ($fw_rev)}"
-  elif grep -q 'ZX-SMT' <<<"$ids"; then err "Прошивка для ДРУГОЙ модели: $ids — НЕ прошивайте!"; return 1
-  else warn "Модель не определена — убедитесь у продавца, что файл для SMT156 вашей ревизии."; fi
   [[ -f "$FW_OUT/out/parameter.txt" ]] || { [[ -f "$FW_OUT/out/Image/parameter.txt" ]] && cp "$FW_OUT/out/Image/parameter.txt" "$FW_OUT/out/parameter.txt"; }
   [[ -f "$FW_OUT/out/parameter.txt" ]] && {
     grep -oE '\([^)]+\)' "$FW_OUT/out/parameter.txt" | tr -d '()' | cut -d: -f1 > "$FW_OUT/fw-partitions.txt"

@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 2.1 — 2026-12-06
+- EN: Menu 3: the SMT156 model check (searching all images incl. super.img for the model string) can be skipped with a question, if you are sure about the file; the default is to check. The partition table comparison still runs.
+- RU: Меню 3: проверку модели SMT156 (поиск строки модели во всех образах, включая super.img) можно пропустить по вопросу, если вы уверены в файле; по умолчанию проверка выполняется. Сравнение таблицы разделов остаётся.
+
 ## 2.0 — 2026-12-06
 - EN: Firmware unpacking no longer depends on rk2918_tools (the TeeFirefly/rk2918_tools GitHub repository is gone, git asked for a login). The script now carries its own Python unpacker `rkunpack.py` (RKFW → loader + embedded RKAF → partition files, PARM header stripped from parameter.txt, optional MD5 check of firmware.img); it is written to `~/smt156/tools/rkunpack.py` on first use.
 - RU: Распаковка прошивки больше не зависит от rk2918_tools (репозитория TeeFirefly/rk2918_tools на GitHub нет, git просил логин). В скрипт встроен свой распаковщик на Python `rkunpack.py` (RKFW → загрузчик и вложенный RKAF → файлы разделов, заголовок PARM снимается с parameter.txt, по желанию проверка MD5 firmware.img); при первом запуске он записывается в `~/smt156/tools/rkunpack.py`.

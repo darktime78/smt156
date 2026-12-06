@@ -18,7 +18,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="2.0"
+VERSION="2.1"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -856,24 +856,29 @@ fw_check() {
   esac
   [[ -d "$FW_OUT/out" ]] || { err "Unpacking failed"; return 1; }
   ls -lh "$FW_OUT/out/Image" 2>/dev/null | sed 's/^/    /'
-  say "Checking that it matches SMT156"
-  local ids; ids=$(grep -a -o -h 'ZX-SMT[A-Za-z0-9._-]*' "$FW_OUT"/out/Image/*.img 2>/dev/null | sort -u | head -5)
-  echo "Build strings in the firmware: ${ids:-not found (compressed partition?)}"
-  local cur=""
-  for f in "$(latest_backup)/getprop.txt" "$WORKDIR/diag-latest/getprop.txt"; do
-    [[ -f "$f" ]] && cur=$(grep -m1 'ro.build.display.id' "$f") && break
-  done
-  echo "Current panel firmware (from the backup): ${cur:-no data}"
-  local cur_rev fw_rev
-  cur_rev=$(grep -oE 'ZX-SMT156-R[0-9]+V[0-9.]+[A-Z]?' <<<"$cur" | head -1)
-  fw_rev=$(grep -oE 'ZX-SMT156-R[0-9]+V[0-9.]+[A-Z]?' <<<"$ids" | sort -u | head -1)
-  if [[ -n "$cur_rev" && -n "$fw_rev" && "$cur_rev" != "$fw_rev" ]]; then
-    warn "Board revision differs: panel $cur_rev, firmware $fw_rev. Check compatibility with the seller!"
-    yes_no "Continue anyway?" || return 1
+  echo "Next — checking that the firmware is for SMT156: searching for the model string in all images (with super.img — a few minutes)."
+  if yes_no "Skip the model check? Only if you are sure the file is for SMT156 of your revision"; then
+    warn "Model check skipped at your choice. Firmware for another model may fail to boot."
+  else
+    say "Checking that it matches SMT156"
+    local ids; ids=$(grep -a -o -h 'ZX-SMT[A-Za-z0-9._-]*' "$FW_OUT"/out/Image/*.img 2>/dev/null | sort -u | head -5)
+    echo "Build strings in the firmware: ${ids:-not found (compressed partition?)}"
+    local cur=""
+    for f in "$(latest_backup)/getprop.txt" "$WORKDIR/diag-latest/getprop.txt"; do
+      [[ -f "$f" ]] && cur=$(grep -m1 'ro.build.display.id' "$f") && break
+    done
+    echo "Current panel firmware (from the backup): ${cur:-no data}"
+    local cur_rev fw_rev
+    cur_rev=$(grep -oE 'ZX-SMT156-R[0-9]+V[0-9.]+[A-Z]?' <<<"$cur" | head -1)
+    fw_rev=$(grep -oE 'ZX-SMT156-R[0-9]+V[0-9.]+[A-Z]?' <<<"$ids" | sort -u | head -1)
+    if [[ -n "$cur_rev" && -n "$fw_rev" && "$cur_rev" != "$fw_rev" ]]; then
+      warn "Board revision differs: panel $cur_rev, firmware $fw_rev. Check compatibility with the seller!"
+      yes_no "Continue anyway?" || return 1
+    fi
+    if grep -q 'ZX-SMT156' <<<"$ids"; then ok "Firmware for SMT156${fw_rev:+ ($fw_rev)}"
+    elif grep -q 'ZX-SMT' <<<"$ids"; then err "Firmware for a DIFFERENT model: $ids — do NOT flash!"; return 1
+    else warn "Model not detected — make sure with the seller that the file is for SMT156 of your revision."; fi
   fi
-  if grep -q 'ZX-SMT156' <<<"$ids"; then ok "Firmware for SMT156${fw_rev:+ ($fw_rev)}"
-  elif grep -q 'ZX-SMT' <<<"$ids"; then err "Firmware for a DIFFERENT model: $ids — do NOT flash!"; return 1
-  else warn "Model not detected — make sure with the seller that the file is for SMT156 of your revision."; fi
   [[ -f "$FW_OUT/out/parameter.txt" ]] || { [[ -f "$FW_OUT/out/Image/parameter.txt" ]] && cp "$FW_OUT/out/Image/parameter.txt" "$FW_OUT/out/parameter.txt"; }
   [[ -f "$FW_OUT/out/parameter.txt" ]] && {
     grep -oE '\([^)]+\)' "$FW_OUT/out/parameter.txt" | tr -d '()' | cut -d: -f1 > "$FW_OUT/fw-partitions.txt"
