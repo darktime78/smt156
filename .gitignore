@@ -1,0 +1,15 @@
+# Panel backups, firmware and reports — personal data, never commit
+backup-*/
+diag-*/
+fw-*/
+zigbee-*/
+zigbee-fw/
+*.img
+*.img.zst
+*.gbl
+*.ebl
+*.tar.gz
+smt156.conf
+zigbee-network-backup.json
+*.hpb
+__pycache__/

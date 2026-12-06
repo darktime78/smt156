@@ -1,0 +1,1510 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  smt156.sh — сервисный скрипт для настенной панели ELC SMT156 (RK3566, rk3566_t)
+#  Arch Linux. Подключение панели: Ethernet / Wi-Fi (ADB по сети) или USB.
+#
+#   1) Бэкап               — по сети или USB (ADB + root) либо USB в режиме Loader
+#   2) Откат Panel Assistant — удалить PA, вернуть заводской лаунчер, восстановить разделы
+#   3) Прошивка + установка Panel Assistant
+#   4) Диагностика SMT156   — сбор всего, что нужно для дальнейшей настройки (./smt156.sh zigbee — шлюз Zigbee)
+#   5) README по устройству
+#   6) Zigbee → Home Assistant — мост EFR32 для ZHA (EZSP по TCP), режим MQTT, прошивка модуля
+#
+#  Зависимости:  sudo pacman -S --needed android-tools android-udev gptfdisk zstd pv mosquitto curl python-pipx
+#                pipx install universal-silabs-flasher  (прошивка Zigbee-модуля, меню 6)
+#                yay -S rkdeveloptool-git           (бэкап/прошивка в режиме Loader)
+#  Рабочая папка: $SMT156_DIR (по умолчанию ~/smt156)
+#  Язык: ./smt156.ru.sh --lang en  или  SMT156_LANG=en — английская версия (smt156.sh)
+# =============================================================================
+set -uo pipefail
+
+VERSION="1.3"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# --- язык интерфейса: --lang ru|en, SMT156_LANG или локаль системы ($LANG)
+THIS_LANG=ru
+if [[ "${1:-}" == --lang ]]; then SMT156_LANG="${2:-}"; shift 2 || shift
+elif [[ "${1:-}" == --lang=* ]]; then SMT156_LANG="${1#--lang=}"; shift; fi
+if [[ -z "${SMT156_LANG:-}" ]]; then
+  case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in ru*|uk*|be*|kk*) SMT156_LANG=ru ;; *) SMT156_LANG=en ;; esac
+fi
+export SMT156_LANG
+if [[ "$SMT156_LANG" != "$THIS_LANG" ]]; then
+  case "$SMT156_LANG" in en) _other="$SCRIPT_DIR/smt156.sh" ;; ru) _other="$SCRIPT_DIR/smt156.ru.sh" ;; *) _other="" ;; esac
+  [[ -n "$_other" && -f "$_other" ]] && exec bash "$_other" "$@"
+fi
+WORKDIR="${SMT156_DIR:-$HOME/smt156}"
+CONF="$WORKDIR/smt156.conf"
+ADB_PORT=5555
+SERIAL=""          # серийный номер adb (USB) или ip:port (сеть)
+LINK=""            # usb | net
+ROOT=""            # adbroot | su0 | suc | none
+PANEL_IP=""
+HA_URL="http://homeassistant.local:8123"
+PA_PATTERN='paneld|panelassistant|panel_assistant|panel\.assistant'
+REMOVED=" "        # пакеты, удалённые в этом сеансе (не предлагать переустановку)
+mkdir -p "$WORKDIR"
+
+# ---------------------------------------------------------------- оформление
+if [[ -t 1 ]]; then B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; C=$'\e[36m'; N=$'\e[0m'
+else B=""; G=""; Y=""; R=""; C=""; N=""; fi
+say()  { printf '\n%s==> %s%s\n' "$B$C" "$*" "$N"; }
+ok()   { printf '%s[OK]%s %s\n' "$G" "$N" "$*"; }
+warn() { printf '%s[!]%s  %s\n' "$Y" "$N" "$*"; }
+err()  { printf '%s[x]%s  %s\n' "$R" "$N" "$*" >&2; }
+pause(){ read -r -p "Нажмите Enter, чтобы продолжить… " _; }
+ask()  { local p="$1" d="${2:-}" a; read -r -p "$p${d:+ [$d]}: " a; printf '%s' "${a:-$d}"; }
+yes_no(){ local a; read -r -p "$1 [y/N] " a; [[ "${a,,}" == y* || "${a,,}" == д* ]]; }
+confirm_word(){ local a; warn "$1"; read -r -p "Для подтверждения введите ${B}YES${N}: " a; [[ "$a" == "YES" ]]; }
+have() { command -v "$1" >/dev/null 2>&1; }
+stamp(){ date +%Y%m%d-%H%M%S; }
+
+need() { # need <команда> <пакет/подсказка>
+  have "$1" && return 0
+  err "Не найдено: $1. Установите: $2"; return 1
+}
+
+load_conf() { [[ -f "$CONF" ]] && source "$CONF"; return 0; }
+save_conf() {
+  cat > "$CONF" <<EOF
+PANEL_IP="${PANEL_IP}"
+HA_URL="${HA_URL}"
+EOF
+}
+
+# ------------------------------------------------------------- подключение ADB
+a()   { adb -s "$SERIAL" "$@"; }
+ash() { adb -s "$SERIAL" shell "$@" 2>/dev/null | tr -d '\r'; }
+
+adb_alive() { [[ -n "$SERIAL" ]] && [[ "$(adb -s "$SERIAL" get-state 2>/dev/null)" == "device" ]]; }
+
+connect_usb() {
+  say "Подключение по USB"
+  echo "На панели: Настройки → О планшете → 7× «Номер сборки» → Для разработчиков → «Отладка по USB»."
+  echo "Подключите кабель USB-C с передачей данных и подтвердите ключ на экране панели."
+  adb start-server >/dev/null 2>&1
+  if ! timeout 90 adb wait-for-usb-device 2>/dev/null; then
+    err "Панель не появилась по USB за 90 с (проверьте кабель, режим USB «Device», отладку)."; return 1
+  fi
+  SERIAL=$(adb devices | awk 'NR>1 && $2=="device" && $1 !~ /:/ {print $1; exit}')
+  [[ -n "$SERIAL" ]] || { err "Устройство не авторизовано — подтвердите отладку на экране панели."; return 1; }
+  LINK=usb; ok "USB: $SERIAL"
+  local ip; ip=$(panel_ip)
+  if [[ -n "$ip" ]]; then
+    PANEL_IP="$ip"; save_conf
+    if yes_no "Включить ADB по сети ($ip:$ADB_PORT), чтобы дальше работать без кабеля?"; then
+      enable_net_adb
+    fi
+  fi
+  return 0
+}
+
+connect_net() {
+  local ip; ip=$(ask "IP-адрес панели" "$PANEL_IP")
+  [[ -n "$ip" ]] || { err "IP не указан"; return 1; }
+  if ! ping -c1 -W2 "$ip" >/dev/null 2>&1; then warn "$ip не отвечает на ping (может быть нормой) — пробую ADB…"; fi
+  adb start-server >/dev/null 2>&1
+  if adb connect "$ip:$ADB_PORT" 2>&1 | grep -qE "connected to|already connected"; then
+    sleep 1; SERIAL="$ip:$ADB_PORT"
+    if adb_alive; then LINK=net; PANEL_IP="$ip"; save_conf; ok "Сеть: $SERIAL"; return 0; fi
+    warn "Подключено, но устройство не авторизовано — подтвердите отладку на экране панели."
+    sleep 8; adb_alive && { LINK=net; PANEL_IP="$ip"; save_conf; ok "Сеть: $SERIAL"; return 0; }
+  fi
+  err "ADB по сети на $ip:$ADB_PORT недоступен."
+  echo "    После перезагрузки панели сетевой ADB выключается. Его включают один раз по USB."
+  return 1
+}
+
+connect_panel() { # connect_panel [usb]  — гарантирует живое ADB-подключение
+  adb_alive && [[ "${1:-}" != usb || "$LINK" == usb ]] && return 0
+  need adb "sudo pacman -S android-tools android-udev" || return 1
+  if [[ "${1:-}" == usb ]]; then connect_usb; return; fi
+  echo "Как подключена панель?"
+  echo "  1) По сети — Ethernet/PoE или Wi-Fi (нужен включённый ADB по сети)"
+  echo "  2) По USB"
+  local c; c=$(ask "Выбор" "$([[ -n "$PANEL_IP" ]] && echo 1 || echo 2)")
+  case "$c" in
+    1) connect_net || { yes_no "Подключиться по USB вместо сети?" && connect_usb; } ;;
+    *) connect_usb ;;
+  esac
+}
+
+panel_ip() {
+  ash ip -4 -o addr show | awk '$2 ~ /^(eth|wlan)/ {split($4,x,"/"); print x[1]; exit}'
+}
+
+enable_net_adb() {
+  local ip; ip=$(panel_ip)
+  [[ -n "$ip" ]] || { err "У панели нет IP-адреса (подключите Ethernet или Wi-Fi)."; return 1; }
+  a tcpip "$ADB_PORT" >/dev/null 2>&1; sleep 3
+  if adb connect "$ip:$ADB_PORT" 2>&1 | grep -qE "connected"; then
+    PANEL_IP="$ip"; save_conf; ok "ADB по сети: $ip:$ADB_PORT (выключится после перезагрузки панели)"
+  else warn "Не удалось подключиться к $ip:$ADB_PORT"; fi
+}
+
+# ------------------------------------------------------------------- root
+detect_root() {
+  [[ -n "$ROOT" ]] && return 0
+  if [[ "$(ash id -u)" == "0" ]]; then ROOT=adbroot
+  elif [[ "$(ash 'echo id -u | su 0 sh' 2>/dev/null)" == "0" ]]; then ROOT=su0
+  elif [[ "$(ash "su -c 'id -u'" 2>/dev/null)" == "0" ]]; then ROOT=suc
+  elif [[ "$(ash getprop ro.debuggable)" == "1" ]]; then
+    a root >/dev/null 2>&1; sleep 4
+    if [[ "$LINK" == net ]]; then adb connect "$SERIAL" >/dev/null 2>&1; sleep 2; fi
+    timeout 30 adb -s "$SERIAL" wait-for-device 2>/dev/null
+    [[ "$(ash id -u)" == "0" ]] && ROOT=adbroot || ROOT=none
+  else ROOT=none; fi
+  case "$ROOT" in
+    none) warn "Root недоступен: полный бэкап по сети невозможен (используйте режим Loader по USB)." ;;
+    *)    ok "Root: $ROOT" ;;
+  esac
+}
+# выполнить команду под root и вернуть текст
+rsh() {
+  local b; b=$(printf '%s' "$1" | base64 -w0)
+  case "$ROOT" in
+    adbroot) ash "$1" ;;
+    su0)     ash "echo $b | base64 -d | su 0 sh" ;;
+    suc)     ash "echo $b | base64 -d | su -c sh" ;;
+    *)       return 1 ;;
+  esac
+}
+# выполнить команду под root и отдать сырые байты (для dd)
+rexec_out() {
+  local b; b=$(printf '%s' "$1" | base64 -w0)
+  case "$ROOT" in
+    adbroot) adb -s "$SERIAL" exec-out "$1" ;;
+    su0)     adb -s "$SERIAL" exec-out "echo $b | base64 -d | su 0 sh" ;;
+    suc)     adb -s "$SERIAL" exec-out "echo $b | base64 -d | su -c sh" ;;
+    *)       return 1 ;;
+  esac
+}
+
+# ---------------------------------------------------------- rkdeveloptool / Loader
+rk_check() {
+  need rkdeveloptool "yay -S rkdeveloptool-git" || return 1
+  if ! rkdeveloptool -h 2>&1 | grep -q "ReadLBA"; then
+    err "Установлен rkdeveloptool с длинными командами (pine64). Нужен rkdeveloptool-git (AUR)."; return 1
+  fi
+}
+wait_loader() {
+  local i
+  for i in $(seq 1 60); do
+    if rkdeveloptool ld 2>/dev/null | grep -qE "Mode=(Loader|Maskrom)"; then
+      rkdeveloptool ld 2>/dev/null | grep -q "Mode=Maskrom" && warn "Устройство в режиме MaskROM (не Loader)!"
+      ok "$(rkdeveloptool ld 2>/dev/null | head -1)"; return 0
+    fi
+    sleep 1
+  done
+  err "Панель не перешла в режим Loader за 60 с."; return 1
+}
+to_loader() {
+  rk_check || return 1
+  if rkdeveloptool ld 2>/dev/null | grep -q "Mode="; then ok "Панель уже в режиме Loader/MaskROM"; return 0; fi
+  say "Перевожу панель в режим Loader (USB-кабель должен быть подключён к ПК)"
+  if adb_alive; then a reboot loader >/dev/null 2>&1
+  else connect_panel usb && a reboot loader >/dev/null 2>&1; fi
+  SERIAL=""; LINK=""; ROOT=""
+  wait_loader
+}
+
+byname() { # ls -l /dev/block/by-name (с root, если без него не читается)
+  local o; o=$(ash 'ls -l /dev/block/by-name/')
+  if ! grep -q -- '->' <<<"$o" && [[ -n "$ROOT" && "$ROOT" != none ]]; then o=$(rsh 'ls -l /dev/block/by-name/'); fi
+  printf '%s\n' "$o" | grep -vE ' mmcblk[0-9]+(boot[0-9]+|rpmb)? -> '   # без ссылок на весь диск
+}
+latest_backup() { ls -1dt "$WORKDIR"/backup-* 2>/dev/null | head -1; }
+pick_backup() {
+  local list i=1 d sel
+  mapfile -t list < <(ls -1dt "$WORKDIR"/backup-* 2>/dev/null)
+  ((${#list[@]})) || { err "Бэкапов в $WORKDIR нет."; return 1; }
+  echo "Бэкапы:" >&2
+  for d in "${list[@]}"; do printf '  %d) %s  %s  [%s]\n' "$i" "$(basename "$d")" "$(du -sh "$d" 2>/dev/null | cut -f1)" "$(backup_method "$d" || true)" >&2; ((i++)); done
+  sel=$(ask "Номер" 1)
+  [[ "$sel" =~ ^[0-9]+$ ]] && (( sel>=1 && sel<=${#list[@]} )) || { err "Неверный выбор"; return 1; }
+  printf '%s' "${list[sel-1]}"
+}
+
+# =============================================================================
+#  1. БЭКАП
+# =============================================================================
+backup_compare() {
+  cat <<EOF
+${B}Бэкап по сети (ADB + root) и по USB (режим Loader) — чем отличаются${N}
+
+                         По сети / USB через ADB        По USB в режиме Loader
+  Что читается           весь eMMC, сектор 0 → конец   весь eMMC, сектор 0 → конец
+  Загрузчик, GPT,        да                             да
+   серийный номер, MAC
+  mmcblk*boot0/boot1     да (отдельные файлы)           нет
+  Android во время       работает                       выключен
+   чтения
+  Системные разделы      точная копия (read-only)       точная копия
+   boot, super, vbmeta,
+   dtbo, recovery, uboot
+  userdata, metadata,    снимок «на ходу»: возможны     точная копия
+   cache, misc           незавершённые записи
+  Root                   нужен (su есть в прошивке)     не нужен
+  Скорость (~29 ГиБ)     Wi-Fi: час и больше;           USB 2.0: ~30–60 мин
+                         Ethernet быстрее
+  Проверка               размер + SHA-256 мелких        размер образа
+                         разделов
+
+Итог: для отката прошивки сетевой бэкап полноценный — всё, что нужно для загрузки, копируется
+точно. Отличаются только данные (userdata и т. п.): при восстановлении из «живого» снимка
+файловой системе может понадобиться проверка, последние изменения могут потеряться
+(при откате userdata обычно и так стирается сбросом).
+
+Рекомендация: один раз — эталонный бэкап по USB в режиме Loader (до любых изменений);
+дальше — по сети перед каждым шагом. Перед сетевым бэкапом закройте приложения на панели
+и используйте Ethernet: при обрыве Wi-Fi образ будет неполным (скрипт это проверит).
+EOF
+}
+
+mark_backup() { # mark_backup <dir> <adb-live|loader|light>
+  local d="$1" m="$2"
+  {
+    echo "method=$m"
+    echo "date=$(date '+%F %T')"
+    echo "link=${LINK:-?}"
+    echo "root=${ROOT:-?}"
+    case "$m" in
+      adb-live) echo "note=Снято на работающем Android: системные разделы точные, userdata/metadata/cache/misc — снимок на ходу" ;;
+      loader)   echo "note=Снято в режиме Loader: Android выключен, копия полностью согласованная" ;;
+      light)    echo "note=Лёгкий бэкап: только свойства, APK, настройки — образа памяти нет" ;;
+    esac
+  } > "$d/backup-method.txt"
+}
+backup_method() { sed -n 's/^method=//p' "$1/backup-method.txt" 2>/dev/null; }
+
+backup_light() { # backup_light <dir>  — без root: свойства, пакеты, APK, настройки
+  local d="$1"; mkdir -p "$d/apk"
+  say "Лёгкий бэкап (без root): свойства, пакеты, заводские APK, настройки"
+  ash getprop > "$d/getprop.txt"
+  ash pm list packages -f > "$d/packages.txt"
+  ash pm list packages -3 > "$d/packages-3rd.txt"
+  byname > "$d/by-name.txt"
+  ash cat /proc/partitions > "$d/partitions.txt"
+  ash cmd package resolve-activity -c android.intent.category.HOME -a android.intent.action.MAIN > "$d/home-launcher.txt"
+  for ns in global secure system; do ash settings list "$ns" > "$d/settings-$ns.txt"; done
+  local p f
+  while read -r p; do
+    p=${p#package:}; [[ -z "$p" ]] && continue
+    [[ "$p" =~ $PA_PATTERN ]] && continue
+    for f in $(ash pm path "$p" | cut -d: -f2); do
+      a pull "$f" "$d/apk/${p}__$(basename "$f")" >/dev/null 2>&1 && printf '.'
+    done
+  done < "$d/packages-3rd.txt"
+  echo; ok "Сторонние/заводские APK: $(ls "$d/apk" | wc -l) файлов"
+  echo "Не забудьте также бэкап настроек Panel Assistant (.hpb): http://${PANEL_IP:-IP}:8888/ → Install → Backup"
+}
+
+backup_adb_full() { # по сети или USB, нужен root
+  local d="$1"
+  detect_root
+  [[ "$ROOT" == none ]] && { err "Нужен root (su или adb root). Используйте вариант «Loader по USB»."; return 1; }
+  local first disk disk_name size
+  first=$(byname | awk '/->/ {print $NF; exit}')
+  disk=${first%p[0-9]*}; disk_name=$(basename "$disk")
+  size=$(( $(num "$(ash cat "/sys/block/$disk_name/size")") * 512 ))
+  (( size > 0 )) || { err "Не удалось определить размер eMMC"; return 1; }
+  ok "eMMC: $disk ($((size/1024/1024)) МиБ)"
+  echo "Что сохранить?"
+  echo "  1) Весь eMMC одним образом (как в режиме Loader; ~$((size/1024/1024/1024)) ГиБ)"
+  echo "  2) Разделы по отдельности (кроме userdata)"
+  echo "  3) И то и другое"
+  local c; c=$(ask "Выбор" 3)
+  [[ "$LINK" == net ]] && warn "По Wi-Fi полный образ займёт около часа и больше; по Ethernet/USB — быстрее."
+  echo "Бэкап снимается на работающем Android: системные разделы будут точными, а userdata/metadata —"
+  echo "снимком «на ходу». Полностью согласованная копия — только в режиме Loader (меню 1 → 2)."
+  if yes_no "Остановить сторонние приложения на время бэкапа (снимок данных будет аккуратнее)?"; then
+    local p3
+    for p3 in $(ash pm list packages -3 | cut -d: -f2); do
+      [[ "$p3" =~ $PA_PATTERN ]] && continue
+      ash am force-stop "$p3"
+    done
+    ok "Сторонние приложения остановлены"
+  fi
+  rsh sync >/dev/null 2>&1 && ok "Буферы записи сброшены на диск (sync)"
+  mark_backup "$d" adb-live
+  local meter="cat"; have pv && meter="pv"
+  mkdir -p "$d/parts"
+  if [[ "$c" == 1 || "$c" == 3 ]]; then
+    say "Читаю весь eMMC → smt156-full.img"
+    if [[ $meter == pv ]]; then rexec_out "dd if=$disk bs=4194304 2>/dev/null" | pv -s "$size" > "$d/smt156-full.img"
+    else rexec_out "dd if=$disk bs=4194304 2>/dev/null" > "$d/smt156-full.img"; fi
+    local got; got=$(stat -c %s "$d/smt156-full.img")
+    [[ "$got" -eq "$size" ]] && ok "Полный образ: $got байт" || err "Размер не совпал: $got из $size — повторите."
+    rsh "ls -l /dev/block/${disk_name}boot0 /dev/block/${disk_name}boot1 2>/dev/null" | grep -q boot0 && {
+      for bp in boot0 boot1; do rexec_out "dd if=/dev/block/${disk_name}$bp bs=1048576 2>/dev/null" > "$d/emmc-$bp.img"; done
+      ok "Аппаратные загрузочные области eMMC: emmc-boot0/1.img"; }
+  fi
+  if [[ "$c" == 2 || "$c" == 3 ]]; then
+    say "Читаю разделы"
+    local name target psize rsum lsum
+    while read -r name target; do
+      [[ "$name" == userdata ]] && continue
+      psize=$(num "$(rsh "blockdev --getsize64 $target")")
+      printf '  %-14s %8s МиБ ' "$name" "$(( psize/1024/1024 ))"
+      rexec_out "dd if=$target bs=4194304 2>/dev/null" > "$d/parts/$name.img"
+      [[ "$(stat -c %s "$d/parts/$name.img")" -eq "$psize" ]] || printf '%s' "${Y}размер не совпал ${N}"
+      if (( psize < 600*1024*1024 )); then
+        rsum=$(rsh "sha256sum $target" | cut -d' ' -f1); lsum=$(sha256sum "$d/parts/$name.img" | cut -d' ' -f1)
+        [[ "$rsum" == "$lsum" ]] && echo "${G}ok${N}" || echo "${R}хеш не совпал${N}"
+      else echo "(без сверки хеша)"; fi
+    done < <(byname | awk '/->/ {print $(NF-2), $NF}')
+  fi
+  echo "Примечание: userdata и metadata снимаются «на ходу» (смонтированы). Для точной копии — бэкап в режиме Loader."
+}
+
+backup_loader() { # USB, режим Loader, root не нужен
+  local d="$1"
+  to_loader || return 1
+  rkdeveloptool rfi | tee "$d/flash-info.txt"
+  rkdeveloptool ppt | tee "$d/partition-table.txt"
+  local sectors; sectors=$(grep -oE '[0-9]+ Sectors' "$d/flash-info.txt" | head -1 | cut -d' ' -f1)
+  if [[ -z "$sectors" ]]; then
+    sectors=$(ask "Не удалось прочитать число секторов. Введите вручную (Flash Size в секторах)")
+  fi
+  [[ "$sectors" =~ ^[0-9]+$ ]] || { err "Нет числа секторов"; return 1; }
+  say "Читаю весь eMMC: $sectors секторов (~$((sectors/2048)) МиБ). Не трогайте кабель."
+  rkdeveloptool rl 0 "$sectors" "$d/smt156-full.img" || { err "Ошибка чтения"; return 1; }
+  local got; got=$(stat -c %s "$d/smt156-full.img")
+  [[ "$got" -eq $((sectors*512)) ]] && ok "Полный образ: $got байт" || err "Размер $got ≠ $((sectors*512))"
+  mark_backup "$d" loader
+  rkdeveloptool rd >/dev/null 2>&1; ok "Панель перезагружается в Android"
+}
+
+split_image() { # разрезать полный образ на разделы по GPT
+  local d="$1" img="$1/smt156-full.img"
+  [[ -f "$img" ]] || return 0
+  need sgdisk "sudo pacman -S gptfdisk" || return 0
+  sgdisk -p "$img" > "$d/gpt.txt" 2>&1 && ok "Таблица GPT читается" || { err "GPT не читается — образ неполный?"; return 1; }
+  yes_no "Разрезать полный образ на отдельные разделы (нужен sudo, ещё столько же места)?" || return 0
+  local loop dev name
+  loop=$(sudo losetup -Pf --show -r "$img") || return 1
+  mkdir -p "$d/parts"
+  for dev in "${loop}"p*; do
+    name=$(lsblk -no PARTLABEL "$dev"); [[ -z "$name" ]] && continue
+    [[ -f "$d/parts/$name.img" ]] && continue
+    sudo dd if="$dev" of="$d/parts/$name.img" bs=4M status=none && printf '  %s\n' "$name"
+  done
+  sudo chown -R "$(id -un)": "$d/parts"; sudo losetup -d "$loop"
+}
+
+finish_backup() {
+  local d="$1"
+  say "Контрольные суммы"
+  ( cd "$d" && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt )
+  [[ -f "$d/backup-method.txt" ]] || mark_backup "$d" light
+  ok "Бэкап: $d ($(du -sh "$d" | cut -f1)), способ: $(backup_method "$d")"
+  sed -n 's/^note=/    /p' "$d/backup-method.txt"
+  echo "Храните 2 копии на разных носителях. В образе — личные данные и пароли Wi-Fi: не публикуйте его."
+}
+
+menu_backup() {
+  local d; d="$WORKDIR/backup-$(stamp)"
+  echo "${B}1. Бэкап${N}"
+  echo "  1) По сети или USB через ADB (нужен root) — весь eMMC; данные снимаются «на ходу»"
+  echo "  2) По USB в режиме Loader (root не нужен) — весь eMMC, полностью согласованная копия"
+  echo "  3) Только лёгкий бэкап (без root): свойства, APK, настройки"
+  echo "  4) Чем отличаются способы 1 и 2"
+  echo "  0) Назад"
+  case "$(ask "Выбор" 1)" in
+    1) connect_panel || return; mkdir -p "$d"; backup_light "$d"; backup_adb_full "$d"; split_image "$d"; finish_backup "$d" ;;
+    2) connect_panel usb || return; mkdir -p "$d"; backup_light "$d"; backup_loader "$d"; split_image "$d"; finish_backup "$d" ;;
+    3) connect_panel || return; mkdir -p "$d"; backup_light "$d"; finish_backup "$d" ;;
+    4) backup_compare; pause; menu_backup ;;
+    *) return ;;
+  esac
+}
+
+# =============================================================================
+#  2. ОТКАТ PANEL ASSISTANT
+# =============================================================================
+restore_launcher() {
+  local b; b=$(latest_backup)
+  local f="$b/home-launcher.txt" pkg act
+  if [[ -f "$f" ]]; then
+    pkg=$(grep -m1 -oE 'packageName=[^ ]+' "$f" | cut -d= -f2)
+    act=$(grep -m1 -oE ' name=[^ ]+' "$f" | cut -d= -f2)
+  fi
+  [[ "${pkg:-}" =~ $PA_PATTERN ]] && { warn "В бэкапе лаунчером уже был Panel Assistant"; pkg=""; }
+  if [[ -z "${pkg:-}" || -z "${act:-}" ]]; then
+    warn "Заводской лаунчер не найден в бэкапе. Варианты:"
+    ash 'cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME' | grep / | sed 's/^/    /'
+    local comp; comp=$(ask "Введите компонент лаунчера (пакет/активность) или пусто — пропустить")
+    [[ -z "$comp" ]] && return 0
+    pkg=${comp%%/*}; act=${comp#*/}
+  fi
+  [[ "$act" == .* ]] && act="$pkg$act"
+  if ash pm list packages | grep -q "package:$pkg\$"; then
+    ash cmd package set-home-activity "$pkg/$act" && ok "Домашний экран: $pkg/$act"
+  else
+    local apk; apk=$(ls "$b"/apk/"${pkg}"__*.apk 2>/dev/null)
+    if [[ -n "$apk" ]]; then a install-multiple -r $apk && ash cmd package set-home-activity "$pkg/$act" && ok "Лаунчер переустановлен"
+    else warn "Пакета $pkg нет на панели и в бэкапе."; fi
+  fi
+}
+
+reinstall_vendor_apks() {
+  local b; b=$(latest_backup); [[ -d "$b/apk" ]] || return 0
+  local p apks
+  while read -r p; do
+    p=${p#package:}; [[ -z "$p" || "$REMOVED" == *" $p "* || "$p" =~ $PA_PATTERN ]] && continue
+    ash pm list packages | grep -q "package:$p\$" && continue
+    apks=$(ls "$b"/apk/"${p}"__*.apk 2>/dev/null); [[ -z "$apks" ]] && continue
+    yes_no "Пакета $p нет — установить из бэкапа?" && a install-multiple -r $apks
+  done < "$b/packages-3rd.txt"
+}
+
+rollback_pa() {
+  connect_panel || return
+  say "Удаление Panel Assistant"
+  local pkgs p
+  pkgs=$(ash pm list packages | grep -iE "$PA_PATTERN" | cut -d: -f2)
+  if [[ -z "$pkgs" ]]; then ok "Пакеты Panel Assistant не найдены"
+  else
+    echo "$pkgs" | sed 's/^/    /'
+    if yes_no "Удалить эти пакеты?"; then
+      for p in $pkgs; do
+        REMOVED+="$p "
+        a uninstall "$p" 2>&1 | grep -q Success && ok "Удалён $p" || {
+          warn "$p не удаляется обычным способом (системный?) — отключаю для пользователя 0"
+          ash pm uninstall --user 0 "$p"; }
+      done
+    fi
+  fi
+  local extra; extra=$(ash pm list packages | grep -iE 'wallpanelcontrol|com\.termux|\.ava|knoop7' | cut -d: -f2)
+  if [[ -n "$extra" ]]; then
+    echo "Найдены дополнительные приложения из инструкции:"; echo "$extra" | sed 's/^/    /'
+    if yes_no "Удалить и их?"; then for p in $extra; do REMOVED+="$p "; a uninstall "$p" >/dev/null 2>&1 && ok "Удалён $p"; done; fi
+  fi
+  restore_launcher
+  reinstall_vendor_apks
+  echo
+  echo "Осталось в Home Assistant: Настройки → Устройства и службы → Panel Assistant → панель → ⋮ → Удалить."
+  echo "Если ставили мост/WallPanelControl — удалите их MQTT-/интеграционные устройства там же."
+}
+
+restore_partitions() {
+  local b; b=$(pick_backup) || return
+  local parts="$b/parts"
+  [[ -d "$parts" ]] || { err "В бэкапе нет папки parts/ (разрежьте образ: меню 1 → split)."; split_image "$b"; [[ -d "$parts" ]] || return; }
+  ( cd "$b" && sha256sum -c --quiet SHA256SUMS.txt ) && ok "Контрольные суммы бэкапа в порядке" || { err "Бэкап повреждён!"; return 1; }
+  local default="boot dtbo vbmeta recovery misc super" list=() n
+  for n in $default; do [[ -f "$parts/$n.img" ]] && list+=("$n"); done
+  echo "Будут записаны разделы: ${list[*]}"
+  echo "Дополнительно можно вернуть данные «как в момент бэкапа»: metadata + userdata (только на ЭТУ же панель)."
+  local withdata=no; yes_no "Восстановить также metadata и userdata?" && withdata=yes
+  if [[ $withdata == yes && "$(backup_method "$b")" == adb-live ]]; then
+    warn "metadata и userdata в этом бэкапе сняты на работающей панели («на ходу»)."
+    warn "Возможна проверка файловой системы при загрузке и потеря последних изменений."
+    yes_no "Всё равно восстановить данные из этого бэкапа?" || withdata=no
+  fi
+  [[ $withdata == yes ]] && for n in metadata userdata; do [[ -f "$parts/$n.img" ]] && list+=("$n"); done
+  confirm_word "Запись разделов ${list[*]} на панель. Загрузчик и таблица разделов не трогаются." || return
+  to_loader || return
+  for n in "${list[@]}"; do
+    printf '  %-10s ' "$n"; rkdeveloptool wlx "$n" "$parts/$n.img" >/dev/null 2>&1 && echo "${G}ok${N}" || echo "${R}ОШИБКА${N}"
+  done
+  rkdeveloptool rd >/dev/null 2>&1; ok "Перезагрузка. Если зависнет на логотипе — recovery → Wipe data."
+}
+
+restore_full_image() {
+  local b; b=$(pick_backup) || return
+  local img="$b/smt156-full.img"
+  [[ -f "$img" ]] || { err "В бэкапе нет smt156-full.img"; return 1; }
+  warn "Крайний случай: запись всего eMMC с сектора 0 в режиме Loader."
+  warn "Используйте, только если таблица разделов изменилась и восстановление по разделам невозможно."
+  [[ "$(backup_method "$b")" == adb-live ]] && warn "Образ снят по сети на работающей панели: системная часть точная, userdata — снимок «на ходу» (после записи может понадобиться сброс данных)."
+  confirm_word "Перезаписать ВСЮ память панели образом $(basename "$b")/smt156-full.img?" || return
+  to_loader || return
+  rkdeveloptool wl 0 "$img" && ok "Записано" || err "Ошибка записи"
+  rkdeveloptool rd >/dev/null 2>&1
+}
+
+factory_reset() {
+  connect_panel || return
+  warn "Сброс Android стирает userdata: приложения, Wi-Fi, настройки."
+  yes_no "Перезагрузить панель в recovery для сброса?" || return
+  a reboot recovery
+  echo "В меню recovery: кнопками/касанием выберите «Wipe data/factory reset» → Yes → «Reboot system now»."
+}
+
+menu_rollback() {
+  echo "${B}2. Откат Panel Assistant${N}"
+  echo "  1) Удалить Panel Assistant и вернуть заводской лаунчер (без перепрошивки)"
+  echo "  2) Сброс Android до заводских настроек (recovery)"
+  echo "  3) Восстановить системные разделы из бэкапа (USB, режим Loader)"
+  echo "  4) Записать полный образ eMMC из бэкапа (крайний случай)"
+  echo "  0) Назад"
+  case "$(ask "Выбор" 1)" in
+    1) rollback_pa ;; 2) factory_reset ;; 3) restore_partitions ;; 4) restore_full_image ;; *) return ;;
+  esac
+}
+
+# =============================================================================
+#  3. ПРОШИВКА + УСТАНОВКА PANEL ASSISTANT
+# =============================================================================
+FW_FILE=""; FW_OUT=""
+rk_tools() { # находит img_unpack / afptool, при желании собирает
+  local t="$WORKDIR/tools/rk2918_tools"
+  if have afptool && have img_unpack; then IMG_UNPACK=img_unpack; AFPTOOL=afptool; return 0; fi
+  if [[ -x "$t/afptool" && -x "$t/img_unpack" ]]; then IMG_UNPACK="$t/img_unpack"; AFPTOOL="$t/afptool"; return 0; fi
+  warn "Нет afptool/img_unpack для распаковки прошивки Rockchip."
+  yes_no "Скачать и собрать rk2918_tools в $t?" || return 1
+  need git "sudo pacman -S git" && need make "sudo pacman -S base-devel" || return 1
+  rm -rf "$t"; git clone --depth 1 https://github.com/TeeFirefly/rk2918_tools.git "$t" && make -C "$t" >/dev/null \
+    && IMG_UNPACK="$t/img_unpack" && AFPTOOL="$t/afptool" && ok "rk2918_tools собраны" || { err "Сборка не удалась"; return 1; }
+}
+
+fw_check() {
+  FW_FILE=$(ask "Путь к файлу прошивки" "${FW_FILE:-$HOME/firmware.img}")
+  FW_FILE="${FW_FILE/#\~/$HOME}"
+  [[ -f "$FW_FILE" ]] || { err "Файл не найден: $FW_FILE"; return 1; }
+  FW_FILE=$(realpath "$FW_FILE")
+  FW_OUT="$WORKDIR/fw-$(basename "${FW_FILE%.*}")"; mkdir -p "$FW_OUT"
+  say "Проверка $(basename "$FW_FILE") ($(du -h "$FW_FILE" | cut -f1))"
+  sha256sum "$FW_FILE" | tee "$FW_OUT/firmware.sha256"
+  local magic; magic=$(head -c 4 "$FW_FILE")
+  case "$magic" in
+    RKFW|RKAF)
+      ok "Формат: пакет Rockchip ($magic)"
+      rk_tools || return 1
+      if [[ "$magic" == RKFW ]]; then
+        "$IMG_UNPACK" "$FW_FILE" "$FW_OUT/fw-raw.img" | tee "$FW_OUT/img_unpack.txt"
+        ( cd "$FW_OUT" && "$AFPTOOL" -unpack fw-raw.img out >/dev/null ) && rm -f "$FW_OUT/fw-raw.img"
+      else ( cd "$FW_OUT" && "$AFPTOOL" -unpack "$FW_FILE" out >/dev/null ); fi
+      ;;
+    *)
+      if [[ "$(dd if="$FW_FILE" bs=1 skip=512 count=8 2>/dev/null)" == "EFI PART" ]]; then
+        ok "Формат: сырой образ eMMC (GPT)"; need sgdisk "sudo pacman -S gptfdisk" || return 1
+        sgdisk -p "$FW_FILE" | tee "$FW_OUT/gpt.txt"
+        local loop dev name; loop=$(sudo losetup -Pf --show -r "$FW_FILE") || return 1
+        mkdir -p "$FW_OUT/out/Image"
+        for dev in "${loop}"p*; do name=$(lsblk -no PARTLABEL "$dev"); [[ -n "$name" ]] && sudo dd if="$dev" of="$FW_OUT/out/Image/$name.img" bs=4M status=none; done
+        sudo chown -R "$(id -un)": "$FW_OUT"; sudo losetup -d "$loop"
+      else err "Неизвестный формат (первые байты: $(head -c 8 "$FW_FILE" | od -An -tx1 | tr -d ' \n'))"; return 1; fi
+      ;;
+  esac
+  [[ -d "$FW_OUT/out" ]] || { err "Распаковка не удалась"; return 1; }
+  ls -lh "$FW_OUT/out/Image" 2>/dev/null | sed 's/^/    /'
+  say "Проверка соответствия SMT156"
+  local ids; ids=$(grep -a -o -h 'ZX-SMT[A-Za-z0-9._-]*' "$FW_OUT"/out/Image/*.img 2>/dev/null | sort -u | head -5)
+  echo "Строки сборки в прошивке: ${ids:-не найдены (раздел сжат?)}"
+  local cur=""
+  for f in "$(latest_backup)/getprop.txt" "$WORKDIR/diag-latest/getprop.txt"; do
+    [[ -f "$f" ]] && cur=$(grep -m1 'ro.build.display.id' "$f") && break
+  done
+  echo "Текущая прошивка панели (из бэкапа): ${cur:-нет данных}"
+  local cur_rev fw_rev
+  cur_rev=$(grep -oE 'ZX-SMT156-R[0-9]+V[0-9.]+[A-Z]?' <<<"$cur" | head -1)
+  fw_rev=$(grep -oE 'ZX-SMT156-R[0-9]+V[0-9.]+[A-Z]?' <<<"$ids" | sort -u | head -1)
+  if [[ -n "$cur_rev" && -n "$fw_rev" && "$cur_rev" != "$fw_rev" ]]; then
+    warn "Ревизия платы отличается: панель $cur_rev, прошивка $fw_rev. Уточните у продавца совместимость!"
+    yes_no "Всё равно продолжить?" || return 1
+  fi
+  if grep -q 'ZX-SMT156' <<<"$ids"; then ok "Прошивка для SMT156${fw_rev:+ ($fw_rev)}"
+  elif grep -q 'ZX-SMT' <<<"$ids"; then err "Прошивка для ДРУГОЙ модели: $ids — НЕ прошивайте!"; return 1
+  else warn "Модель не определена — убедитесь у продавца, что файл для SMT156 вашей ревизии."; fi
+  [[ -f "$FW_OUT/out/parameter.txt" ]] && {
+    grep -oE '\([^)]+\)' "$FW_OUT/out/parameter.txt" | tr -d '()' | cut -d: -f1 > "$FW_OUT/fw-partitions.txt"
+    echo "Разделы прошивки: $(tr '\n' ' ' < "$FW_OUT/fw-partitions.txt")"
+    local bk; bk=$(latest_backup)
+    if [[ -f "$bk/by-name.txt" ]]; then
+      awk '/->/ && $(NF-2) !~ /^mmcblk/ {print $(NF-2)}' "$bk/by-name.txt" | sort > "$FW_OUT/cur-partitions.txt"
+      if diff <(sort "$FW_OUT/fw-partitions.txt") "$FW_OUT/cur-partitions.txt" >/dev/null; then ok "Таблица разделов совпадает с панелью"
+      else warn "Таблица разделов ОТЛИЧАЕТСЯ — прошивка по разделам не подойдёт, откат будет сложнее:"
+        diff <(sort "$FW_OUT/fw-partitions.txt") "$FW_OUT/cur-partitions.txt" | sed 's/^/    /'; fi
+    fi
+  }
+  return 0
+}
+
+fw_flash_parts() {
+  [[ -d "$FW_OUT/out/Image" ]] || { fw_check || return; }
+  local img="$FW_OUT/out/Image" list=() n f
+  for f in "$img"/*.img; do
+    n=$(basename "$f" .img)
+    case "$n" in uboot|trust|MiniLoaderAll|parameter|update-script|recover-script) continue ;; esac
+    list+=("$n")
+  done
+  echo "Разделы к записи: ${list[*]}"
+  echo "Загрузчик (uboot, MiniLoader) и таблица разделов НЕ трогаются."
+  local with_uboot=no; [[ -f "$img/uboot.img" ]] && yes_no "Записать также uboot.img (только если без него не загружается)?" && with_uboot=yes
+  [[ $with_uboot == yes ]] && list+=("uboot")
+  confirm_word "Полная перепрошивка стирает приложения и Panel Assistant. Бэкап сделан?" || return
+  to_loader || return
+  for n in "${list[@]}"; do
+    printf '  %-12s ' "$n"
+    if rkdeveloptool wlx "$n" "$img/$n.img" >/dev/null 2>&1; then echo "${G}ok${N}"
+    else echo "${Y}пропуск (нет такого раздела на панели?)${N}"; fi
+  done
+  rkdeveloptool rd >/dev/null 2>&1
+  ok "Готово. Первая загрузка — до 10 минут. Зависла на логотипе > 10 мин → recovery → Wipe data."
+}
+
+fw_flash_full() {
+  [[ -n "$FW_FILE" ]] || { fw_check || return; }
+  local ut; ut=$(command -v upgrade_tool || true)
+  [[ -z "$ut" && -x "$WORKDIR/tools/upgrade_tool" ]] && ut="$WORKDIR/tools/upgrade_tool"
+  [[ -z "$ut" ]] && ut=$(ask "Путь к upgrade_tool (Rockchip Linux_Upgrade_Tool / rkbin/tools)")
+  [[ -x "$ut" ]] || { err "upgrade_tool не найден"; return 1; }
+  warn "upgrade_tool uf обновит загрузчик и таблицу разделов. Команды lf/ef НЕ используются."
+  confirm_word "Прошить $(basename "$FW_FILE") целиком?" || return
+  to_loader || return
+  sudo "$ut" uf "$FW_FILE" && ok "Прошивка завершена" || err "upgrade_tool вернул ошибку"
+}
+
+install_pa() {
+  say "Установка Panel Assistant"
+  connect_panel || return
+  local model build
+  model=$(ash getprop ro.product.model); build=$(ash getprop ro.build.display.id)
+  echo "Модель: $model | Прошивка: $build | Android $(ash getprop ro.build.version.release)"
+  [[ "$model" == rk3566_t ]] || warn "Модель не rk3566_t"
+  [[ "$build" == ZX-SMT156* ]] || warn "Строка прошивки не ZX-SMT156…"
+  if [[ -z "$(panel_ip)" ]] && yes_no "У панели нет сети. Подключить Wi-Fi?"; then
+    local ssid pass; ssid=$(ask "SSID"); read -r -s -p "Пароль: " pass; echo
+    ash cmd wifi set-wifi-enabled enabled; ash cmd wifi connect-network "$ssid" wpa2 "$pass" || warn "Подключите Wi-Fi вручную"
+    sleep 10
+  fi
+  ash settings put global stay_on_while_plugged_in 7
+  ash settings put system screen_off_timeout 2147483647
+  ash settings put global wifi_sleep_policy 2
+  echo "WebView: $(ash dumpsys webviewupdate | grep -m1 -i 'Current WebView package' | sed -E 's/.*\): *//')"
+  [[ "$LINK" == usb ]] && enable_net_adb
+  local ip; ip=$(panel_ip)
+  HA_URL=$(ask "Адрес Home Assistant" "$HA_URL"); save_conf
+  echo "  1) Установить из Home Assistant (рекомендуется)"
+  echo "  2) Консольный установщик проекта"
+  if [[ "$(ask "Способ" 1)" == 2 ]]; then
+    local tmp; tmp=$(mktemp -d)
+    curl -fsSL https://raw.githubusercontent.com/panel-assistant/android/main/scripts/install.sh -o "$tmp/install.sh" \
+      || curl -fsSL https://raw.githubusercontent.com/maxlyth/ha-paneld/main/scripts/install.sh -o "$tmp/install.sh" \
+      || { err "Не удалось скачать установщик"; return 1; }
+    yes_no "Просмотреть установщик перед запуском?" && ${PAGER:-less} "$tmp/install.sh"
+    echo "Адрес панели для установщика: $ip:$ADB_PORT"
+    bash "$tmp/install.sh"
+  else
+    cat <<EOF
+
+  1. Откройте $HA_URL/config/integrations/dashboard
+  2. «Добавить интеграцию» → Panel Assistant → «Add a panel on your network»
+  3. Адрес панели: $ip
+  4. На панели нажмите «Разрешить» (отметьте «Всегда разрешать с этого компьютера»)
+  5. «Open the panel's setup page» → имя, вход под пользователем панели, дашборд, зона
+EOF
+    have xdg-open && xdg-open "$HA_URL/config/integrations/dashboard" >/dev/null 2>&1 &
+    pause
+  fi
+  local pk; pk=$(ash pm list packages | grep -iE "$PA_PATTERN" | cut -d: -f2)
+  [[ -n "$pk" ]] && ok "Установлено: $pk  → веб-интерфейс: http://$ip:8888/" \
+                 || warn "Panel Assistant не найден — проверьте раздел «Ремонт» (Repairs) в HA"
+}
+
+menu_flash() {
+  echo "${B}3. Прошивка новой версией и установка Panel Assistant${N}"
+  echo "  1) Проверить и распаковать файл прошивки (модель, разделы)"
+  echo "  2) Прошить по разделам (rkdeveloptool, загрузчик не трогается) — рекомендуется"
+  echo "  3) Прошить целиком (upgrade_tool uf)"
+  echo "  4) Установить Panel Assistant"
+  echo "  5) Весь процесс: проверка → бэкап → прошивка по разделам → установка PA"
+  echo "  0) Назад"
+  case "$(ask "Выбор" 5)" in
+    1) fw_check ;;
+    2) fw_flash_parts ;;
+    3) fw_flash_full ;;
+    4) install_pa ;;
+    5) fw_check || return
+       yes_no "Сделать свежий бэкап перед прошивкой (рекомендуется)?" && menu_backup
+       fw_flash_parts || return
+       say "Жду загрузки Android…"; sleep 30
+       connect_panel usb && install_pa ;;
+    *) return ;;
+  esac
+}
+
+# =============================================================================
+#  4. ДИАГНОСТИКА
+# =============================================================================
+abs_value() { # abs_value <вывод getevent -p> <код оси hex, 4 знака>  → текущее значение
+  grep -E "(^|[^0-9a-f])$2 +: +value" <<<"$1" | head -1 | sed -E 's/.*value (-?[0-9]+).*/\1/'
+}
+num() { [[ "${1:-}" =~ ^[0-9]+$ ]] && echo "$1" || echo 0; }
+
+diagnostics() {
+  connect_panel || return
+  detect_root
+  local d="$WORKDIR/diag-$(stamp)"; mkdir -p "$d"
+  local S="$d/summary.md"
+  say "Диагностика → $d"
+  ash getprop > "$d/getprop.txt"
+  prop() { grep -m1 "^\[$1\]" "$d/getprop.txt" | sed 's/.*: \[\(.*\)\]/\1/'; }
+  {
+    echo "# Диагностика SMT156 — $(date '+%F %T')"
+    echo
+    echo "| Параметр | Значение |"
+    echo "| --- | --- |"
+    echo "| Модель | $(prop ro.product.model) |"
+    echo "| Прошивка | $(prop ro.build.display.id) |"
+    echo "| Android / SDK | $(prop ro.build.version.release) / $(prop ro.build.version.sdk) |"
+    echo "| Патч безопасности | $(prop ro.build.version.security_patch) |"
+    echo "| Тип сборки | $(prop ro.build.type) (debuggable=$(prop ro.debuggable)) |"
+    echo "| Серийный номер | $(prop ro.serialno) |"
+    echo "| Root | $ROOT |"
+    echo "| SELinux | $(ash getenforce) |"
+    echo "| Ядро | $(ash uname -r) |"
+    echo "| Экран | $(ash wm size | tail -1 | awk '{print $NF}'), $(ash wm density | tail -1 | awk '{print $NF}') dpi |"
+  } > "$S"
+  echo "• Сеть"
+  ash ip addr > "$d/ip-addr.txt"; ash ip route > "$d/ip-route.txt"; ash cmd wifi status > "$d/wifi-status.txt"
+  local ip mac_e mac_w ssid
+  ip=$(panel_ip); mac_e=$(ash cat /sys/class/net/eth0/address); mac_w=$(ash cat /sys/class/net/wlan0/address)
+  ssid=$(grep -m1 -oE 'SSID: "[^"]+"' "$d/wifi-status.txt" | cut -d'"' -f2)
+  {
+    echo "| IP | ${ip:-нет} |"
+    echo "| MAC Ethernet | ${mac_e:-нет} |"
+    echo "| MAC Wi-Fi | ${mac_w:-нет} (при случайном MAC в настройках сети — другой) |"
+    echo "| Wi-Fi сеть | ${ssid:-не подключено} |"
+  } >> "$S"
+  echo "• Память и разделы"
+  byname > "$d/by-name.txt"; ash df -h > "$d/df.txt"
+  local first disk; first=$(awk '/->/ {print $NF; exit}' "$d/by-name.txt"); disk=$(basename "${first%p[0-9]*}")
+  echo "| eMMC | /dev/block/$disk, $(( $(num "$(ash cat /sys/block/$disk/size)") / 2048 / 1024 )) ГиБ |" >> "$S"
+  echo "| Разделы | $(awk '/->/ {printf "%s ", $(NF-2)}' "$d/by-name.txt") |" >> "$S"
+  echo "• Приложения"
+  ash pm list packages > "$d/packages.txt"; ash pm list packages -3 > "$d/packages-3rd.txt"
+  ash cmd package resolve-activity -c android.intent.category.HOME -a android.intent.action.MAIN > "$d/home-launcher.txt"
+  local pa wpc ava tmx wv launcher
+  pa=$(grep -iE "$PA_PATTERN" "$d/packages.txt" | cut -d: -f2 | tr '\n' ' ')
+  wpc=$(grep -i wallpanelcontrol "$d/packages.txt" | cut -d: -f2); ava=$(grep -iE '\.ava|knoop7' "$d/packages.txt" | cut -d: -f2 | tr '\n' ' ')
+  tmx=$(grep -c 'com.termux' "$d/packages.txt")
+  launcher=$(grep -m1 -oE 'packageName=[^ ]+' "$d/home-launcher.txt" | cut -d= -f2)
+  wv=$(ash dumpsys webviewupdate | grep -m1 -i 'Current WebView package' | sed -E 's/.*\): *//')
+  {
+    echo "| Panel Assistant | ${pa:-не установлен} |"
+    echo "| WallPanelControl / Ava / Termux | ${wpc:-нет} / ${ava:-нет} / $([[ $tmx -gt 0 ]] && echo есть || echo нет) |"
+    echo "| Домашний экран | ${launcher:-?} |"
+    echo "| WebView | ${wv:-?} |"
+    echo "| Сторонние приложения | $(sed 's/package://' "$d/packages-3rd.txt" | tr '\n' ' ') |"
+  } >> "$S"
+  echo "• Оборудование"
+  ash 'ls -l /dev/gpio_control /dev/ledjni /dev/ttyS* /dev/input/ /dev/snd/ 2>&1' > "$d/dev-nodes.txt"
+  ash cat /proc/bus/input/devices > "$d/input-devices.txt"
+  local gpio_perm led_perm ths hum irdev tdev hdev traw hraw tval hval
+  gpio_perm=$(grep -m1 'gpio_control' "$d/dev-nodes.txt" | awk '{print $1}')
+  led_perm=$(grep -m1 'ledjni' "$d/dev-nodes.txt" | awk '{print $1}')
+  inputdev() { awk -v n="$1" '/^N: Name=/ {name=tolower($0)} /^H: Handlers=/ { if (index(name, n) && match($0, /event[0-9]+/)) {print "/dev/input/" substr($0, RSTART, RLENGTH); exit} }' "$d/input-devices.txt"; }
+  tdev=$(inputdev sun-ths); hdev=$(inputdev sun-hum); irdev=$(inputdev pwm)
+  if [[ -n "$tdev" ]]; then traw=$(ash getevent -p "$tdev"); tval=$(abs_value "$traw" 0006); fi
+  if [[ -n "$hdev" ]]; then hraw=$(ash getevent -p "$hdev"); hval=$(abs_value "$hraw" 001d); fi
+  printf '%s\n---\n%s\n' "${traw:-}" "${hraw:-}" > "$d/climate-getevent.txt"
+  scale() { [[ -z "$1" ]] && { echo "—"; return; }; (( $1 > 200 )) && awk -v v="$1" 'BEGIN{printf "%.1f (сырое %d, сотые доли)", v/100, v}' || echo "$1 (целые единицы)"; }
+  {
+    echo "| /dev/gpio_control (реле, IO) | ${gpio_perm:-нет} |"
+    echo "| /dev/ledjni (RGB-подсветка) | ${led_perm:-нет} |"
+    echo "| Температура sun-ths | ${tdev:-нет} → $(scale "${tval:-}") °C |"
+    echo "| Влажность sun-hum | ${hdev:-нет} → $(scale "${hval:-}") % |"
+    echo "| ИК-приёмник fdd70030.pwm | ${irdev:-нет} |"
+    echo "| Последовательные порты | $(grep -oE '/dev/ttyS[0-9]+' "$d/dev-nodes.txt" | tr '\n' ' ') (RS485: ttyS5, ttyS9 по документации) |"
+    echo "| Права ttyS5 / ttyS9 | $(grep -E 'ttyS5$' "$d/dev-nodes.txt" | awk '{print $1}') / $(grep -E 'ttyS9$' "$d/dev-nodes.txt" | awk '{print $1}') |"
+  } >> "$S"
+  echo "• Zigbee / Thread / Matter"
+  ash 'ps -A -o PID,NAME,ARGS 2>/dev/null || ps -A' > "$d/ps.txt"
+  grep -iE 'efr32|lmiot|z3|zigbee|mqtt|mosquit|ember|ezsp|ncp|otbr|ot-daemon|ot-ctl|openthread|matter|chip-tool' "$d/ps.txt" | grep -v gatekeeper > "$d/radio-procs.txt"
+  if [[ "$ROOT" != none && -s "$d/radio-procs.txt" ]]; then
+    local pid
+    for pid in $(awk '{print $1}' "$d/radio-procs.txt"); do
+      { echo "== PID $pid: $(rsh "tr '\\0' ' ' < /proc/$pid/cmdline")"; rsh "ls -l /proc/$pid/fd 2>/dev/null | grep -E 'tty|socket'"; } >> "$d/radio-procs-detail.txt"
+    done
+  fi
+  # открытые TCP-порты
+  { ash 'cat /proc/net/tcp /proc/net/tcp6'; [[ "$ROOT" != none ]] && rsh 'cat /proc/net/tcp /proc/net/tcp6'; } \
+    | awk '$4=="0A" {split($2,x,":"); print x[2]}' | sort -u \
+    | while read -r h; do printf '%d ' "0x$h"; done > "$d/listen-ports.txt"
+  local ports eui=""; ports=$(cat "$d/listen-ports.txt")
+  if [[ " $ports " == *" 1883 "* ]] && have mosquitto_sub && [[ -n "$ip" ]]; then
+    echo "  Слушаю MQTT панели 15 с (gw/#)…"
+    timeout 15 mosquitto_sub -h "$ip" -p 1883 -t 'gw/#' -v > "$d/zigbee-mqtt.txt" 2>&1
+    eui=$(grep -m1 -oE '^gw/[0-9A-Fa-f]{16}' "$d/zigbee-mqtt.txt" | cut -d/ -f2)
+  fi
+  local otbr; otbr=$(curl -s -m 3 "http://$ip:8081/node/state" 2>/dev/null)
+  {
+    echo "| Процессы радио | $(awk '{print $2}' "$d/radio-procs.txt" | sort -u | tr '\n' ' ') |"
+    echo "| Zigbee-модуль (EFR32) | $(grep -m1 -E 'lmiot|efr32|Z3Gateway' "$d/radio-procs.txt" | awk '{$1=$2=""; sub(/^ +/,""); print}') |"
+    echo "| Открытые TCP-порты | $ports |"
+    echo "| MQTT 1883 на панели | $([[ " $ports " == *" 1883 "* ]] && echo открыт || echo закрыт) |"
+    echo "| Zigbee-шлюз EUI64 (gw/…) | ${eui:-не найден (нужен mosquitto_sub и активный шлюз)} |"
+    echo "| OpenThread REST :8081 | ${otbr:-нет ответа} |"
+  } >> "$S"
+  # выводы
+  {
+    echo
+    echo "## Выводы"
+    [[ -n "$gpio_perm" ]] && echo "- Реле/IO: /dev/gpio_control есть ($gpio_perm). Карта: IO-1=GPIO0, IO-2=GPIO1, реле=GPIO2 и GPIO3."
+    [[ "$ROOT" != none ]] && echo "- Root доступен ($ROOT): возможен полный бэкап по сети и мосты к RS485/Zigbee." \
+                          || echo "- Root нет: полный бэкап только в режиме Loader по USB."
+    [[ -n "$tval" ]] && echo "- Датчик климата отвечает. Масштаб: $( (( ${tval:-0} > 200 )) && echo 'сотые доли (÷100)' || echo 'целые единицы')."
+    [[ -n "$irdev" ]] && echo "- ИК-приёмник есть ($irdev): кнопки пульта приходят как клавиши Android (DPAD 19–22, OK 66)."
+    grep -qE 'lmiot|efr32|Z3Gateway' "$d/radio-procs.txt" && echo "- Zigbee: модуль EFR32 на $(grep -m1 -oE '/dev/tty[A-Za-z0-9]+' "$d/radio-procs.txt") ($(grep -m1 -oE -- '-b +[0-9]+' "$d/radio-procs.txt" | awk '{print $2}') бод), служба «zigbee». Подробности: меню 4 → 4."
+    [[ -n "$eui" ]] && echo "- Встроенный Zigbee-шлюз Silicon Labs отвечает по MQTT: топики gw/$eui/…"
+    [[ -z "$pa" ]] && echo "- Panel Assistant не установлен: меню 3 → 4."
+  } >> "$S"
+  tar -C "$WORKDIR" -czf "$d.tar.gz" "$(basename "$d")"
+  ln -sfn "$d" "$WORKDIR/diag-latest"
+  echo; cat "$S"; echo
+  ok "Отчёт: $S"; ok "Архив для поддержки: $d.tar.gz (без файлов прошивки)"
+}
+
+zigbee_info() { # zigbee_info [папка] — подробности о встроенном Zigbee-шлюзе (EFR32, служба zigbee)
+  connect_panel || return
+  detect_root
+  local d="${1:-$WORKDIR/zigbee-$(stamp)}"; mkdir -p "$d"
+  local Z="$d/zigbee.md" cmd pid tty baud exe svc rcs f conn
+  say "Zigbee-шлюз → $d"
+  cmd=$(ash 'ps -A -o PID,ARGS' | grep -E 'lmiot|efr32|Z3Gateway' | grep -v grep | head -1)
+  pid=$(awk '{print $1}' <<<"$cmd"); cmd=$(sed -E 's/^ *[0-9]+ +//' <<<"$cmd")
+  tty=$(grep -oE '/dev/tty[A-Za-z0-9]+' <<<"$cmd" | head -1)
+  baud=$(grep -oE -- '-b +[0-9]+' <<<"$cmd" | awk '{print $2}')
+  svc=$(ash getprop init.svc.zigbee)
+  ash cat /system/bin/zigbee.sh > "$d/zigbee.sh.txt" 2>/dev/null
+  rcs=$(ash 'grep -rlE "zigbee|lmiot" /system/etc/init /vendor/etc/init /odm/etc/init /system_ext/etc/init 2>/dev/null')
+  : > "$d/init-rc.txt"; for f in $rcs; do { echo "### $f"; ash cat "$f"; } >> "$d/init-rc.txt"; done
+  exe=$(awk '{print $1}' <<<"$cmd"); [[ "$exe" == /* ]] || exe=$(ash "command -v $exe")
+  if [[ -n "$exe" ]] && a pull "$exe" "$d/gateway.bin" >/dev/null 2>&1; then
+    strings -n 4 "$d/gateway.bin" | grep -iE 'mqtt|tcp://|ssl://|1883|localhost|127\.0\.0\.1|gw/|emberznet|ezsp|version|lmiot|http|/dev/tty|\.json|/data/' \
+      | sort -u > "$d/gateway-strings.txt"
+  fi
+  [[ "$ROOT" != none && -n "$pid" ]] && rsh "ls -l /proc/$pid/fd 2>/dev/null" > "$d/gateway-fds.txt"
+  [[ "$ROOT" != none ]] && rsh "find /system /vendor /odm /data -maxdepth 4 \( -iname '*lmiot*' -o -iname '*zigbee*' -o -iname '*efr32*' \) 2>/dev/null | head -80" > "$d/files.txt"
+  # TCP-соединения шлюза с MQTT-портом 1883 (0x075B), любые состояния
+  conn=$({ ash 'cat /proc/net/tcp /proc/net/tcp6'; [[ "$ROOT" != none ]] && rsh 'cat /proc/net/tcp /proc/net/tcp6'; } \
+         | awk '$3 ~ /:075B$/ || $2 ~ /:075B$/ {print $2, $3, $4}' | sort -u)
+  {
+    echo "# Zigbee-шлюз SMT156 — $(date '+%F %T')"
+    echo
+    echo "| Параметр | Значение |"
+    echo "| --- | --- |"
+    echo "| Служба init «zigbee» | ${svc:-нет} |"
+    echo "| Процесс | ${cmd:-не найден} (PID ${pid:-—}) |"
+    echo "| UART модуля | ${tty:-?}, ${baud:-?} бод |"
+    echo "| Права UART | $(ash ls -l "${tty:-/dev/null}" | awk '{print $1, $3":"$4}') |"
+    echo "| Соединения с :1883 | ${conn:-нет (брокера на панели нет или шлюз не подключается)} |"
+    echo
+    echo "## zigbee.sh"; echo '```sh'; cat "$d/zigbee.sh.txt"; echo '```'
+    echo "## init .rc"; echo '```'; cat "$d/init-rc.txt"; echo '```'
+    echo "## Строки из бинарника шлюза (MQTT, версии, пути)"; echo '```'; head -120 "$d/gateway-strings.txt" 2>/dev/null; echo '```'
+    [[ -s "$d/gateway-fds.txt" ]] && { echo "## Открытые файлы шлюза"; echo '```'; cat "$d/gateway-fds.txt"; echo '```'; }
+    [[ -s "$d/files.txt" ]] && { echo "## Файлы"; echo '```'; cat "$d/files.txt"; echo '```'; }
+  } > "$Z"
+  ok "UART: ${tty:-?} @ ${baud:-?}, служба zigbee: ${svc:-?}"
+  if yes_no "Послушать 127.0.0.1:1883 на панели 25 с — поймать подключение шлюза к MQTT (ничего не меняет)?"; then
+    ash 'rm -f /data/local/tmp/mqtt-connect.bin; timeout 25 toybox nc -s 127.0.0.1 -p 1883 -l > /data/local/tmp/mqtt-connect.bin 2>/dev/null; ls -l /data/local/tmp/mqtt-connect.bin'
+    a pull /data/local/tmp/mqtt-connect.bin "$d/mqtt-connect.bin" >/dev/null 2>&1
+    if [[ -s "$d/mqtt-connect.bin" ]]; then
+      { echo "## Пакет MQTT CONNECT от шлюза"; echo '```'; od -A x -t x1z -v "$d/mqtt-connect.bin" | head -20; echo '```'; } >> "$Z"
+      ok "Шлюз подключается к MQTT-брокеру на 127.0.0.1:1883 (пакет сохранён)"
+    else warn "За 25 с подключений к 127.0.0.1:1883 не было"; fi
+  fi
+  echo; cat "$Z" | head -40; echo "…"
+  ok "Отчёт: $Z"
+}
+
+install_vendor_test_app() {
+  connect_panel || return
+  local apk; apk=$(ask "Путь к smt-demo.apk (из архива производителя: smt-demo/app/release/smt-demo.apk)")
+  apk="${apk/#\~/$HOME}"; [[ -f "$apk" ]] || { err "Файл не найден"; return 1; }
+  a install -r "$apk" && ok "Установлено приложение «smt-test». На панели: External interface — реле, IO, IR, RS-485; LED; Temperature and humidity."
+  echo "Чтобы удалить после проверки: adb uninstall com.elc.smt_test"
+}
+
+menu_diag() {
+  echo "${B}4. Диагностика SMT156${N}"
+  echo "  1) Полная диагностика (отчёт summary.md + архив)"
+  echo "  2) Установить тестовое приложение производителя smt-demo.apk (проверка реле/IO/IR/RS485/LED)"
+  echo "  3) Показать события ввода в реальном времени (ИК-пульт, датчики) — Ctrl+C для выхода"
+  echo "  4) Zigbee: подробности о встроенном шлюзе (UART, служба, MQTT)"
+  echo "  0) Назад"
+  case "$(ask "Выбор" 1)" in
+    1) diagnostics ;;
+    2) install_vendor_test_app ;;
+    3) connect_panel && adb -s "$SERIAL" shell getevent -lt ;;
+    4) zigbee_info ;;
+    *) return ;;
+  esac
+}
+
+# =============================================================================
+#  6. ZIGBEE → HOME ASSISTANT
+#  Встроенный модуль EFR32 (/dev/ttyS6, 115200, ASH с XON/XOFF). Служба init «zigbee»
+#  запускает /system/bin/zigbee.sh → /data/vensi/lmiot-efr32 (копия /system/xbin/lmiot-efr32).
+#  Режим ZHA: копия в /data/vensi заменяется сценарием-мостом TTY↔TCP 6638 (toybox nc),
+#  /system не меняется. Откат — вернуть оригинал и перезапустить службу.
+# =============================================================================
+ZB_DIR=/data/vensi
+ZB_BIN=$ZB_DIR/lmiot-efr32
+ZB_TTY=/dev/ttyS6
+ZB_PORT=6638
+ZB_MARK="SMT156-ZIGBEE-BRIDGE"
+
+zb_need_root() {
+  connect_panel || return 1
+  detect_root
+  [[ "$ROOT" != none ]] || { err "Нужен root (su). На этой прошивке он есть — проверьте подключение."; return 1; }
+}
+
+zb_mode() { # bridge | vendor | none
+  local head; head=$(rsh "head -c 300 $ZB_BIN 2>/dev/null" | tr -d '\0')
+  if grep -q "$ZB_MARK" <<<"$head"; then echo bridge
+  elif [[ -n "$head" ]]; then echo vendor
+  else echo none; fi
+}
+
+zb_listening() { # порт 6638 (0x19EE) в LISTEN?
+  { ash 'cat /proc/net/tcp /proc/net/tcp6'; rsh 'cat /proc/net/tcp /proc/net/tcp6'; } 2>/dev/null \
+    | awk '$4=="0A" && $2 ~ /:19EE$/ {f=1} END {exit !f}'
+}
+
+zb_status() {
+  zb_need_root || return
+  say "Состояние Zigbee"
+  local ip; ip=$(panel_ip)
+  echo "Служба zigbee:     $(ash getprop init.svc.zigbee)"
+  echo "Режим:             $(case $(zb_mode) in bridge) echo 'мост для ZHA (шлюз производителя отключён)';; vendor) echo 'шлюз производителя (lmiot-efr32)';; *) echo 'файла шлюза нет';; esac)"
+  echo "Процессы:          $(ash 'ps -A -o PID,ARGS' | grep -E 'lmiot|nc -L|zigbee' | grep -v grep | sed 's/^ *//' | tr '\n' ';')"
+  if zb_listening; then ok "Порт $ZB_PORT слушается на панели"
+    if timeout 3 bash -c "</dev/tcp/$ip/$ZB_PORT" 2>/dev/null; then ok "Порт $ip:$ZB_PORT доступен с этого ПК"
+    else warn "С ПК порт $ip:$ZB_PORT не открывается (сеть/фаервол?)"; fi
+  else echo "Порт $ZB_PORT: не слушается"; fi
+  [[ -n "$(rsh "ls $ZB_BIN.orig 2>/dev/null")" ]] && echo "Резервная копия шлюза: $ZB_BIN.orig"
+  echo "Скорость моста:    $(rsh "cat $ZB_DIR/bridge.conf 2>/dev/null" | sed -n 's/^BAUD=//p' | grep . || echo 115200)"
+  echo "Клиентов на порту: $(zb_clients)"
+}
+
+zb_enable_bridge() {
+  zb_need_root || return
+  say "Мост Zigbee для ZHA: EFR32 $ZB_TTY ↔ TCP $ZB_PORT"
+  if ! ash 'toybox nc --help 2>&1' | grep -q -- '-L'; then
+    err "В toybox на панели нет nc с ключом -L — мост этим способом не поднять."; return 1; fi
+  cat <<EOF
+Что произойдёт:
+  • шлюз производителя lmiot-efr32 будет остановлен и больше не запустится;
+    его копия сохранится как $ZB_BIN.orig, оригинал в /system/xbin не трогается;
+  • служба zigbee при каждой загрузке будет запускать мост $ZB_TTY ↔ TCP-порт $ZB_PORT;
+  • устройства, сопряжённые с приложением производителя, скорее всего придётся сопрячь заново в ZHA;
+  • порт $ZB_PORT открыт в локальной сети без пароля — держите панель в доверенной сети/VLAN.
+Откат: меню 6 → 3.
+EOF
+  yes_no "Продолжить?" || return
+  local bridge conn b1 b2
+  bridge=$(cat <<EOF
+#!/system/bin/sh
+# $ZB_MARK — установлен smt156.sh $(date +%F)
+# Мост Zigbee EFR32 ($ZB_TTY, 115200, ASH/XON-XOFF) ↔ TCP $ZB_PORT для ZHA (socket://IP:$ZB_PORT).
+# Запускается службой init «zigbee» вместо lmiot-efr32. Откат: вернуть $ZB_BIN.orig.
+rm -f $ZB_DIR/bridge-conn.pid
+while :; do
+  BAUD=115200; [ -f $ZB_DIR/bridge.conf ] && . $ZB_DIR/bridge.conf   # скорость меняет smt156.sh (меню 6 → 8)
+  stty -F $ZB_TTY \$BAUD raw -echo -ixon -ixoff -crtscts 2>/dev/null
+  echo "\$(date) bridge start baud=\$BAUD" >> $ZB_DIR/bridge.log
+  toybox nc -L -p $ZB_PORT $ZB_DIR/zigbee-bridge-conn.sh >> $ZB_DIR/bridge.log 2>&1
+  sleep 3
+done
+EOF
+)
+  conn=$(cat <<EOF
+#!/system/bin/sh
+# $ZB_MARK: обработчик одного TCP-соединения (stdin/stdout = сокет)
+PF=$ZB_DIR/bridge-conn.pid
+if [ -f \$PF ]; then                          # закрыть «зависшее» прежнее соединение,
+  P=\$(cat \$PF)                                # только если это наш cat $ZB_TTY
+  grep -q $(basename $ZB_TTY) /proc/\$P/cmdline 2>/dev/null && kill \$P 2>/dev/null
+fi
+cat $ZB_TTY &
+R=\$!
+echo \$R > \$PF
+cat > $ZB_TTY
+kill \$R 2>/dev/null
+EOF
+)
+  b1=$(printf '%s\n' "$bridge" | base64 -w0); b2=$(printf '%s\n' "$conn" | base64 -w0)
+  rsh "
+    mkdir -p $ZB_DIR
+    [ -f $ZB_BIN.orig ] || { head -c 300 $ZB_BIN 2>/dev/null | grep -q $ZB_MARK || cp -p $ZB_BIN $ZB_BIN.orig 2>/dev/null; }
+    setprop ctl.stop zigbee; sleep 1; pkill -f lmiot-efr32; sleep 1
+    echo $b1 | base64 -d > $ZB_BIN.new && chmod 0755 $ZB_BIN.new && mv -f $ZB_BIN.new $ZB_BIN
+    echo $b2 | base64 -d > $ZB_DIR/zigbee-bridge-conn.sh && chmod 0755 $ZB_DIR/zigbee-bridge-conn.sh
+    setprop ctl.start zigbee
+  " >/dev/null
+  sleep 4
+  if zb_listening; then ok "Мост работает: порт $ZB_PORT"
+  else err "Порт $ZB_PORT не слушается. Лог: adb shell su 0 cat $ZB_DIR/bridge.log"; return 1; fi
+  local ip; ip=$(panel_ip)
+  cat <<EOF
+
+${B}Подключение в Home Assistant (ZHA):${N}
+  Настройки → Устройства и службы → Добавить интеграцию → Zigbee Home Automation
+  → «Ввести вручную» (Enter manually)
+     Тип радио:            EZSP (Silicon Labs)
+     Путь к порту:         socket://$ip:$ZB_PORT
+     Скорость:             115200
+     Управление потоком:   software
+  Если ZHA найдёт сеть на модуле — можно оставить её или создать новую.
+  Устройства из приложения производителя, скорее всего, придётся сопрячь заново.
+  Совет: закрепите IP $ip за панелью в роутере и используйте Ethernet.
+EOF
+}
+
+zb_restore_vendor() {
+  zb_need_root || return
+  local mode; mode=$(zb_mode)
+  [[ "$mode" == vendor ]] && { ok "Уже стоит шлюз производителя"; return 0; }
+  confirm_word "Вернуть заводской Zigbee-шлюз lmiot-efr32 (ZHA потеряет связь с модулем)?" || return
+  rsh "
+    setprop ctl.stop zigbee; sleep 1; pkill -f 'nc -L -p $ZB_PORT'; pkill -f zigbee-bridge-conn; pkill -f 'cat $ZB_TTY'
+    if [ -f $ZB_BIN.orig ]; then mv -f $ZB_BIN.orig $ZB_BIN; else rm -f $ZB_BIN; fi
+    rm -f $ZB_DIR/zigbee-bridge-conn.sh $ZB_DIR/bridge-conn.pid $ZB_DIR/bridge.conf
+    setprop ctl.start zigbee
+  " >/dev/null
+  sleep 5
+  if ash 'ps -A -o ARGS' | grep -q '[l]miot-efr32'; then ok "Шлюз производителя снова запущен"
+  else warn "lmiot-efr32 пока не виден — подождите 10 с или перезагрузите панель."; fi
+  echo "В Home Assistant удалите интеграцию ZHA, если она больше не нужна."
+}
+
+zb_mqtt_help() { # режим MQTT: оставить шлюз производителя
+  local eui="" f
+  f=$(ls -1t "$WORKDIR"/zigbee-*/mqtt-connect.bin "$WORKDIR"/diag-latest/zigbee/mqtt-connect.bin 2>/dev/null | head -1)
+  [[ -n "$f" ]] && eui=$(strings -n 6 "$f" | grep -m1 -oE 'gw[0-9A-F]{16}' | cut -c3-)
+  eui=${eui:-"<EUI64>"}
+  cat <<EOF
+${B}Режим MQTT (шлюз производителя остаётся):${N}
+Шлюз lmiot-efr32 — MQTT-клиент: tcp://localhost:1883, логин lmiot / пароль lmiot-os3124,
+client-id gw$eui, топики gw/$eui/… (commands, devices, devicejoined, deviceleft,
+devicestatechange, zclresponse, heartbeat). Брокера на панели нет — его нужно поднять:
+
+  1) На панели: Termux (F-Droid) → pkg install mosquitto
+  2) ~/mosquitto.conf:
+       listener 1883 127.0.0.1
+       allow_anonymous true
+       connection ha
+       address <IP Home Assistant>:1883
+       remote_username <MQTT-пользователь HA>
+       remote_password <пароль>
+       topic gw/# both 0
+  3) mosquitto -c ~/mosquitto.conf  (автозапуск — Termux:Boot)
+  4) В HA: Инструменты разработчика → MQTT → подписка gw/#; команды — mqtt.publish в
+     gw/$eui/commands, например {"commands":[{"command":"plugin network-creator-security open-network"}]}
+
+Это низкоуровневое управление без готовых сущностей. Для обычной работы с Zigbee в HA
+рекомендуется режим ZHA (пункт 2).
+EOF
+}
+
+# ---------------------------------------------------------- прошивка модуля EFR32
+ZB_FW_DIR="$WORKDIR/zigbee-fw"
+
+zb_set_baud() { # zb_set_baud <скорость> — скорость UART моста (перезапуск моста)
+  local baud="$1"
+  rsh "echo BAUD=$baud > $ZB_DIR/bridge.conf; pkill -f 'nc -L -p $ZB_PORT'; [ -f $ZB_DIR/bridge-conn.pid ] && kill \$(cat $ZB_DIR/bridge-conn.pid) 2>/dev/null; true" >/dev/null
+  local i; for i in 1 2 3 4 5 6 7 8; do sleep 1; zb_listening && { ok "Мост: $ZB_TTY на $baud бод"; return 0; }; done
+  err "Мост не поднялся после смены скорости"; return 1
+}
+
+zb_clients() { # число установленных TCP-соединений с портом 6638 (например, ZHA)
+  { ash 'cat /proc/net/tcp /proc/net/tcp6'; rsh 'cat /proc/net/tcp /proc/net/tcp6'; } 2>/dev/null \
+    | awk '$4=="01" && $2 ~ /:19EE$/ {print $3}' | sort -u | wc -l
+}
+
+usf_ensure() { # universal-silabs-flasher в изолированном окружении pipx
+  [[ ":$PATH:" == *":$HOME/.local/bin:"* ]] || PATH="$HOME/.local/bin:$PATH"   # сюда pipx кладёт команды
+  have universal-silabs-flasher && return 0
+  warn "universal-silabs-flasher не установлен."
+  echo "  Он будет установлен через pipx — в отдельное виртуальное окружение Python"
+  echo "  (~/.local/share/pipx/venvs/universal-silabs-flasher), без sudo и без изменения системного Python."
+  if ! have pipx; then
+    yes_no "pipx не найден. Установить его (sudo pacman -S python-pipx)?" || return 1
+    sudo pacman -S --needed python-pipx || return 1
+  fi
+  yes_no "Установить universal-silabs-flasher через pipx?" || return 1
+  pipx install universal-silabs-flasher || { err "Установка не удалась"; return 1; }
+  hash -r
+  have universal-silabs-flasher && ok "Установлено: $(command -v universal-silabs-flasher)" \
+    || { err "Команда не найдена после установки — выполните «pipx ensurepath» и перезапустите терминал."; return 1; }
+}
+
+usf_has() { # usf_has <подкоманда|-> <ключ> — поддерживает ли установленная версия ключ
+  local sub="$1"; [[ "$sub" == - ]] && sub=""
+  universal-silabs-flasher $sub --help 2>&1 | grep -q -- "$2"
+}
+usf_global() { # глобальные ключи под установленную версию
+  usf_has - --bootloader-baudrate && printf '%s\n' --bootloader-baudrate 115200
+  return 0
+}
+
+zb_flash_ready() { # общие проверки перед probe/flash
+  zb_need_root || return 1
+  [[ "$(zb_mode)" == bridge ]] || { err "Сначала включите мост (меню 6 → 2): прошивка идёт через него."; return 1; }
+  usf_ensure || return 1
+  if (( $(zb_clients) > 0 )); then
+    warn "К порту $ZB_PORT уже подключён клиент (скорее всего ZHA)."
+    echo "  Отключите ZHA: Настройки → Устройства и службы → Zigbee Home Automation → ⋮ → Отключить."
+    echo "  Иначе ZHA переподключится посреди прошивки и сорвёт её."
+    yes_no "ZHA отключена, продолжить?" || return 1
+  fi
+  mkdir -p "$ZB_FW_DIR"
+}
+
+zb_probe() {
+  zb_flash_ready || return
+  local ip out; ip=$(panel_ip); out="$ZB_FW_DIR/probe-$(stamp).txt"
+  zb_set_baud 115200 || return
+  say "Определяю модуль и прошивку (universal-silabs-flasher probe)"
+  mapfile -t g < <(usf_global)
+  universal-silabs-flasher --device "socket://$ip:$ZB_PORT" "${g[@]}" probe 2>&1 | tee "$out"
+  say "Ищу на панели заводские образы прошивки модуля (.gbl/.ebl)"
+  local files f
+  files=$(rsh "find /system /vendor /odm /product /system_ext /data -maxdepth 6 -type f \( -iname '*.gbl' -o -iname '*.ebl' -o -iname '*efr32*.s37' -o -iname '*ncp*.hex' \) 2>/dev/null | head -40")
+  if [[ -n "$files" ]]; then
+    mkdir -p "$ZB_FW_DIR/vendor"
+    for f in $files; do
+      rexec_out "cat '$f'" > "$ZB_FW_DIR/vendor/$(basename "$f")" && ok "Сохранён заводской образ: $f"
+    done
+  else
+    warn "Заводского образа прошивки модуля на панели не найдено."
+    echo "    Считать прошивку из чипа через загрузчик нельзя — без заводского .gbl вернуть"
+    echo "    исходную прошивку можно только у производителя (ELC/lmiot) или программатором SWD."
+  fi
+  echo
+  echo "Что определилось:"; grep -iE 'detected|application|version|bootloader|ezsp|spinel|cpc' "$out" | sed 's/^/    /' | tail -8
+  echo
+  echo "Точный чип и модуль надёжнее всего определить по маркировке: снимите заднюю крышку и"
+  echo "сфотографируйте радиомодуль (EFR32MG21/MG24/MG13…, производитель модуля)."
+  ok "Отчёт: $out"
+}
+
+zb_fw_meta() { # zb_fw_meta <файл> → «тип скорость»
+  local f="$1" meta type baud
+  meta=$(universal-silabs-flasher dump-gbl-metadata --firmware "$f" 2>/dev/null)
+  type=$(grep -oE 'ncp-uart-(hw|sw)|rcp-uart-802154|ot-rcp|zigbee-router|router|ncp-spi|rcp-spi' <<<"$meta $(basename "$f")" | head -1)
+  baud=$(grep -oE "baudrate['\"]?[=:] *[0-9]+" <<<"$meta" | grep -oE '[0-9]+$' | head -1)
+  [[ -z "$baud" ]] && baud=$(grep -oE '(57600|115200|230400|460800|921600)' <<<"$(basename "$f")" | head -1)
+  echo "${type:-unknown} ${baud:-115200}"
+  printf '%s\n' "$meta" > "$f.meta.txt"
+}
+
+zb_flash_file() { # zb_flash_file [файл .gbl]
+  zb_flash_ready || return
+  local f="${1:-}"; [[ -z "$f" ]] && f=$(ask "Путь к файлу прошивки .gbl")
+  f="${f/#\~/$HOME}"; [[ -f "$f" ]] || { err "Файл не найден: $f"; return 1; }
+  [[ "$f" == *.gbl ]] || { err "Нужен файл .gbl (образ для загрузчика Gecko)"; return 1; }
+  local meta type baud flow extra=()
+  meta=$(zb_fw_meta "$f"); type=${meta% *}; baud=${meta#* }
+  say "Прошивка: $(basename "$f")"
+  echo "Тип: $type, скорость UART приложения: $baud"
+  sed 's/^/    /' "$f.meta.txt" | head -12
+
+  # --- проверки и предупреждения
+  local risky=0
+  case "$type" in
+    ncp-uart-sw) flow=software; ok "Zigbee NCP с программным управлением потоком — как у заводской прошивки" ;;
+    ncp-uart-hw) flow=hardware; risky=1
+      warn "Zigbee NCP с АППАРАТНЫМ управлением потоком (RTS/CTS). Заводская прошивка модуля работает с XON/XOFF:"
+      warn "линии RTS/CTS между модулем и процессором, вероятно, не разведены. Тогда модуль замолчит,"
+      warn "и вернуть его можно будет только программатором SWD." ;;
+    ot-rcp|rcp-uart-802154) flow=hardware; risky=1
+      warn "Прошивка Thread/Multi-PAN RCP: ZHA с ней работать не будет."
+      warn "Для HA нужен OpenThread Border Router с network_device = IP:$ZB_PORT — для RCP по TCP"
+      warn "это официально не поддерживаемый, нестабильный режим (задержки сети ломают протокол Spinel)."
+      warn "Сборки RCP обычно требуют RTS/CTS — те же риски, что выше." ;;
+    *) risky=1; warn "Тип прошивки не определён — убедитесь, что это образ именно для этого модуля." ;;
+  esac
+  local cross=0; [[ "$type" == ot-rcp || "$type" == rcp-uart-802154 ]] && cross=1
+  if grep -qiE 'zbdongle|sonoff|skyconnect|yellow|slzb|zb-gw|ihost|mgm24|smlight|tubes' <<<"$(basename "$f")"; then
+    risky=1; cross=1
+    warn "Файл собран для ДРУГОГО устройства ($(grep -oiE 'zbdongle[a-z]*|sonoff[a-z0-9]*|skyconnect|yellow|slzb-[0-9a-z]+|zb-gw[0-9]+|ihost|mgm24[a-z0-9]*|smlight|tubes' <<<"$(basename "$f")" | head -1))."
+    warn "Совпадения чипа (EFR32MG21/MG24…) недостаточно: важна разводка UART (TX/RX, RTS/CTS), кварц,"
+    warn "усилитель. При несовпадении модуль перестанет отвечать — восстановление только через SWD."
+  fi
+  if (( cross )); then
+    if usf_has flash --allow-cross-flashing; then extra+=(--allow-cross-flashing)
+    else warn "Ваша версия universal-silabs-flasher не знает --allow-cross-flashing — смена типа прошивки может быть отклонена."; fi
+  fi
+  if ! ls "$ZB_FW_DIR"/vendor/*.gbl >/dev/null 2>&1; then
+    warn "Заводского образа модуля нет (меню 6 → 5 его ищет): вернуть исходную прошивку будет нечем."
+    [[ -n "$(zb_latest_profile)" ]] || warn "Профиль модуля не снят — сначала меню 6 → 5."
+  fi
+  echo "Если запись прервётся (обрыв сети), загрузчик Gecko останется — прошивку можно повторить."
+  echo "Опасна не прерванная, а записанная НЕПОДХОДЯЩАЯ прошивка."
+  (( risky )) && { yes_no "Я понимаю риск и знаю, что прошивка подходит к модулю панели. Продолжить?" || return; }
+  if usf_has flash --allow-downgrades; then
+    yes_no "Разрешить понижение версии (если прошивка старее текущей)?" && extra+=(--allow-downgrades)
+  fi
+  confirm_word "Записать $(basename "$f") в Zigbee-модуль панели?" || return
+
+  local ip log; ip=$(panel_ip); log="$ZB_FW_DIR/flash-$(stamp).log"
+  zb_set_baud 115200 || return
+  say "Прошивка через socket://$ip:$ZB_PORT (не выключайте панель и сеть)"
+  local g; mapfile -t g < <(usf_global)
+  universal-silabs-flasher --device "socket://$ip:$ZB_PORT" "${g[@]}" \
+    flash --firmware "$f" "${extra[@]}" 2>&1 | tee "$log"
+  local rc=${PIPESTATUS[0]}
+  zb_set_baud "$baud"
+  if (( rc == 0 )); then ok "Прошивка записана. Мост переключён на $baud бод."
+  else
+    err "universal-silabs-flasher завершился с ошибкой (лог: $log)."
+    echo "  Если модуль остался в загрузчике — повторите прошивку (меню 6 → 6)."
+    return 1
+  fi
+  case "$type" in
+    ncp-uart-*) cat <<EOF
+
+ZHA: Zigbee Home Automation → настроить заново / «Перенастроить радио»:
+  EZSP, socket://$ip:$ZB_PORT, скорость $baud, управление потоком: $flow
+Затем включите интеграцию ZHA обратно.
+EOF
+    ;;
+    ot-rcp|rcp-uart-802154) cat <<EOF
+
+Thread: в HAOS приложение OpenThread Border Router → Конфигурация:
+  network_device: $ip:$ZB_PORT, device: /dev/ttyS3 (заглушка), baudrate: $baud, flow_control по прошивке.
+Режим экспериментальный; при нестабильной работе используйте отдельный Thread-модуль у HAOS.
+EOF
+    ;;
+  esac
+}
+
+zb_fw_catalog() { # скачать прошивку из релизов darkxst/silabs-firmware-builder
+  need curl "sudo pacman -S curl" || return
+  need python3 "sudo pacman -S python" || return
+  local repo="darkxst/silabs-firmware-builder" kw list n sel url name
+  kw=$(ask "Устройство (часть имени файла: zbdonglee — Sonoff ZBDongle-E MG21, mg24, skyconnect…)" "zbdonglee")
+  say "Последний релиз $repo"
+  list=$(curl -fsSL "https://api.github.com/repos/$repo/releases/latest" | python3 -c '
+import json,sys
+d=json.load(sys.stdin); kw=sys.argv[1].lower()
+print("#", d.get("tag_name",""))
+for a in d.get("assets",[]):
+    n=a["name"]
+    if n.endswith(".gbl") and kw in n.lower(): print(n, a["browser_download_url"])' "$kw") \
+    || { err "Не удалось получить список релизов (нет сети или лимит GitHub API)"; return 1; }
+  echo "Релиз: $(head -1 <<<"$list" | cut -c3-)"
+  mapfile -t rows < <(tail -n +2 <<<"$list")
+  ((${#rows[@]})) || { err "Файлов с «$kw» нет. Список: https://github.com/$repo/releases"; return 1; }
+  n=1; for r in "${rows[@]}"; do printf '  %2d) %s\n' "$n" "${r%% *}"; ((n++)); done
+  echo "  ncp-uart-hw/sw — Zigbee (ZHA); ot-rcp — Thread; rcp-uart-802154 — Multi-PAN (не рекомендуется)"
+  sel=$(ask "Номер файла")
+  [[ "$sel" =~ ^[0-9]+$ ]] && (( sel>=1 && sel<=${#rows[@]} )) || { err "Неверный выбор"; return 1; }
+  name=${rows[sel-1]%% *}; url=${rows[sel-1]#* }
+  mkdir -p "$ZB_FW_DIR"
+  curl -fL "$url" -o "$ZB_FW_DIR/$name" || { err "Загрузка не удалась"; return 1; }
+  sha256sum "$ZB_FW_DIR/$name" | tee "$ZB_FW_DIR/$name.sha256"
+  ok "Скачано: $ZB_FW_DIR/$name"
+  warn "Это сборка для устройства «$kw», а не для модуля панели — она только сохраняется, не записывается."
+  zb_fw_compare "$ZB_FW_DIR/$name"
+  echo "Записать проверенный образ можно в меню 6 → 6 (свой файл .gbl)."
+}
+
+# ------------------------------------------- бэкап прошивки/параметров модуля EFR32
+zb_latest_profile() { ls -1dt "$ZB_FW_DIR"/module-* 2>/dev/null | head -1; }
+
+zb_fw_backup() { # всё, что можно снять с модуля без вскрытия панели
+  zb_flash_ready || return
+  local ip d; ip=$(panel_ip); d="$ZB_FW_DIR/module-$(stamp)"; mkdir -p "$d"
+  zb_set_baud 115200 || return
+  say "1/4 Прошивка и конфигурация стека (universal-silabs-flasher probe)"
+  local g; mapfile -t g < <(usf_global)
+  universal-silabs-flasher --device "socket://$ip:$ZB_PORT" "${g[@]}" probe 2>&1 \
+    | sed 's/\x1b\[[0-9;]*m//g' | tee "$d/probe.txt"
+
+  say "2/4 Сеть Zigbee и идентификаторы (bellows)"
+  if ! have bellows; then
+    echo "  bellows сохраняет бэкап сети Zigbee (PAN ID, ключи, счётчики) — с ним сеть можно перенести"
+    echo "  на новую прошивку или в ZHA без повторного сопряжения устройств."
+    yes_no "Установить bellows через pipx (отдельное окружение, без sudo)?" && { have pipx || sudo pacman -S --needed python-pipx; pipx install bellows; hash -r; }
+  fi
+  if have bellows; then
+    local bo=(-d "socket://$ip:$ZB_PORT" -b 115200)
+    bellows --help 2>&1 | grep -q -- '--flow-control' && bo+=(--flow-control software)
+    bellows "${bo[@]}" info   > "$d/bellows-info.txt" 2>&1 && ok "bellows info → bellows-info.txt" || warn "bellows info: см. bellows-info.txt"
+    if bellows --help 2>&1 | grep -qE '^\s+backup'; then
+      bellows "${bo[@]}" backup > "$d/zigbee-network-backup.json" 2>"$d/bellows-backup.err" \
+        && [[ -s "$d/zigbee-network-backup.json" ]] && ok "Бэкап сети Zigbee → zigbee-network-backup.json (секретно: ключи сети!)" \
+        || warn "Бэкап сети не получился (возможно, сеть на модуле не создана) — см. bellows-backup.err"
+    fi
+  else warn "bellows не установлен — пропускаю бэкап сети."; fi
+
+  say "3/4 Заводские образы прошивки на панели"
+  local files f
+  files=$(rsh "find /system /vendor /odm /product /system_ext /data -maxdepth 6 -type f \( -iname '*.gbl' -o -iname '*.ebl' -o -iname '*efr32*.s37' -o -iname '*ncp*.hex' \) 2>/dev/null | head -40")
+  if [[ -n "$files" ]]; then
+    mkdir -p "$ZB_FW_DIR/vendor"
+    for f in $files; do rexec_out "cat '$f'" > "$ZB_FW_DIR/vendor/$(basename "$f")" && ok "Сохранён: $f"; done
+  else warn "Готового образа прошивки модуля на панели нет."; fi
+
+  say "4/4 Профиль модуля"
+  local ver ctune txp eui
+  ver=$(grep -oE "version '[^']+'" "$d/probe.txt" | head -1 | cut -d"'" -f2)
+  ctune=$(sed -n 's/^CONFIG_CTUNE_VALUE=//p' "$d/probe.txt")
+  txp=$(sed -n 's/^CONFIG_TX_POWER_MODE=//p' "$d/probe.txt")
+  eui=$(grep -oiE '([0-9a-f]{2}:){7}[0-9a-f]{2}' "$d/bellows-info.txt" 2>/dev/null | head -1)
+  [[ -z "$eui" ]] && eui=$(strings -n 6 "$WORKDIR"/zigbee-*/mqtt-connect.bin 2>/dev/null | grep -m1 -oE 'gw[0-9A-F]{16}' | cut -c3-)
+  {
+    echo "# Профиль Zigbee-модуля SMT156 — $(date '+%F %T')"
+    echo
+    echo "| Параметр | Значение | Откуда |"
+    echo "| --- | --- | --- |"
+    echo "| Прошивка | EZSP NCP, EmberZNet ${ver:-?} | probe |"
+    echo "| UART | $ZB_TTY, 115200 бод, программное управление потоком (XON/XOFF) | lmiot-efr32 -n 1 -b 115200 |"
+    echo "| CTUNE (подстройка кварца) | ${ctune:-?} | probe (CONFIG_CTUNE_VALUE) |"
+    echo "| TX power mode | ${txp:-?} | probe |"
+    echo "| EUI64 | ${eui:-?} | bellows / MQTT-пакет шлюза |"
+    echo "| Загрузчик Gecko | $(grep -q 'GECKO_BOOTLOADER' "$d/probe.txt" && grep -qi 'Detected ApplicationType.GECKO' "$d/probe.txt" && echo 'отвечает' || echo 'не опрошен (работает приложение — это нормально)') | probe |"
+    echo "| Чип и модуль | ? — по маркировке на модуле | фото |"
+    echo "| Выводы UART TX/RX, RTS/CTS, PTI, LNA/PA | ? — нужен дамп через SWD или документация модуля | — |"
+    echo
+    echo "## Конфигурация стека EmberZNet"
+    echo '```'; grep -E '^CONFIG_' "$d/probe.txt"; echo '```'
+    cat <<'EOT'
+
+## Чего не хватает для сборки «Sonoff-подобной» прошивки под этот модуль
+
+Через UART прочитать прошивку из EFR32 нельзя (у загрузчика Gecko нет команды чтения).
+Чтобы перенести параметры в сборку silabs-firmware-builder, кроме данных выше нужны:
+1. Чип: маркировка на модуле (EFR32MG21A020F768IM32 и т. п.).
+2. Выводы UART (TX/RX), наличие RTS/CTS, PTI, управление LNA/PA — из документации модуля или из дампа флеш-памяти.
+3. Полный дамп флеш-памяти (бэкап «как есть», с токенами и загрузчиком) — только через SWD:
+   программатор J-Link / ST-Link / CMSIS-DAP к контактам SWCLK, SWDIO, GND, 3V3 (и RESET) модуля, затем
+     commander readmem --device <чип> --region @mainflash --outfile efr32-full.bin   (Series 2; плюс @userdata — токены)
+   или OpenOCD:  openocd -f interface/cmsis-dap.cfg -f target/efm32s2.cfg -c "init; dump_image efr32-full.bin 0x0 0x100000; exit"
+   (размер — по объёму флеш-памяти чипа; если включена защита от отладки, чтение невозможно).
+С таким дампом прошивку можно восстановить один в один и выяснить настройку выводов.
+EOT
+  } > "$d/module-profile.md"
+  ok "Профиль: $d/module-profile.md"
+  sed -n '3,12p' "$d/module-profile.md"
+}
+
+zb_fw_compare() { # zb_fw_compare <файл .gbl> — сравнить образ с профилем модуля
+  local f="$1" p meta type baud mver fver target
+  p=$(zb_latest_profile)
+  [[ -n "$p" ]] || { warn "Профиля модуля ещё нет — сначала меню 6 → 5."; return 1; }
+  usf_ensure || return 1
+  meta=$(zb_fw_meta "$f"); type=${meta% *}; baud=${meta#* }
+  fver=$(grep -oE '"(ezsp_version|sdk_version)": *"[^"]*"' "$f.meta.txt" | head -1 | cut -d'"' -f4)
+  [[ -z "$fver" ]] && fver=$(grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?' <<<"$(basename "$f")" | head -1)
+  mver=$(grep -oE 'EmberZNet [0-9.]+' "$p/module-profile.md" | head -1)
+  target=$(grep -oiE 'zbdonglee|zbdonglem|mg24|skyconnect|zbt-?[12]|yellow|slzb-[0-9a-z]+' <<<"$(basename "$f")" | head -1)
+  say "Сравнение: $(basename "$f") ↔ модуль панели"
+  local ft="неизвестно"
+  case "$type" in ncp-uart-sw) ft="программное (XON/XOFF)";; ncp-uart-hw|ot-rcp|rcp-uart-802154) ft="аппаратное (RTS/CTS)";; esac
+  {
+    echo "# Сравнение $(basename "$f") с модулем SMT156 — $(date '+%F %T')"
+    echo
+    echo "| Параметр | Модуль панели | Образ | Совместимо? |"
+    echo "| --- | --- | --- | --- |"
+    echo "| Тип | EZSP NCP (Zigbee) | $type | $([[ $type == ncp-uart-* ]] && echo да || echo 'нет — другой протокол (Thread/RCP)') |"
+    echo "| Управление потоком | программное | $ft | $([[ $type == ncp-uart-sw ]] && echo да || echo 'нет — нужны RTS/CTS') |"
+    echo "| Скорость | 115200 | $baud | $([[ $baud == 115200 ]] && echo да || echo 'другая — мост перенастраивается') |"
+    local vnote="новее — ZHA/bellows поддерживает, сеть переносится через бэкап (меню 6 → 5)"
+    [[ -z "$fver" ]] && vnote="версия образа не определена"
+    [[ -n "$fver" && "${mver#EmberZNet }" == "${fver%.*}"* ]] && vnote="та же версия стека"
+    echo "| Версия | ${mver:-?} | ${fver:-?} | $vnote |"
+    echo "| Целевая плата | модуль панели (чип по маркировке) | ${target:-не указана} | не подтверждено — выводы UART/RF неизвестны |"
+    echo "| CTUNE | $(sed -n 's/^CONFIG_CTUNE_VALUE=//p' "$p/probe.txt") | задаётся сборкой или токеном | при сборке под модуль укажите это значение |"
+    echo
+    echo "Вывод: образ $( [[ $type == ncp-uart-sw && $baud == 115200 ]] && echo 'по протоколу, скорости и управлению потоком совпадает с модулем' || echo 'по протоколу/управлению потоком НЕ совпадает с модулем' ). "
+    echo "Записывать его можно только после подтверждения чипа и выводов UART (маркировка, документация или дамп SWD)."
+    echo "Надёжный путь — собрать ncp-uart-sw свежей версии в silabs-firmware-builder с манифестом под этот модуль:"
+    echo "чип по маркировке, USART на выводах модуля, 115200, без RTS/CTS, CTUNE из профиля."
+  } | tee "$f.compare.md"
+  ok "Сравнение сохранено: $f.compare.md"
+}
+
+zb_baud_menu() {
+  zb_need_root || return
+  [[ "$(zb_mode)" == bridge ]] || { err "Мост не включён (меню 6 → 2)"; return 1; }
+  local cur; cur=$(rsh "cat $ZB_DIR/bridge.conf 2>/dev/null" | sed -n 's/^BAUD=//p')
+  echo "Текущая скорость моста: ${cur:-115200}"
+  local b; b=$(ask "Новая скорость (115200 — заводской NCP/загрузчик, 460800/230400 — RCP)" "${cur:-115200}")
+  [[ "$b" =~ ^(57600|115200|230400|460800|921600)$ ]] || { err "Недопустимая скорость"; return 1; }
+  zb_set_baud "$b"
+}
+
+menu_zigbee() {
+  echo "${B}6. Zigbee → Home Assistant${N}  (модуль EFR32 на $ZB_TTY)"
+  echo "  1) Состояние"
+  echo "  2) Включить мост для ZHA (EZSP по TCP $ZB_PORT) — рекомендуется"
+  echo "  3) Вернуть заводской шлюз lmiot-efr32"
+  echo "  4) Режим MQTT (оставить шлюз производителя) — инструкция"
+  echo "  ── Прошивка модуля EFR32 (через мост; нужен universal-silabs-flasher) ──"
+  echo "  5) Бэкап прошивки и параметров модуля (версия, конфигурация, CTUNE, сеть Zigbee) → профиль"
+  echo "  6) Прошить свой файл .gbl"
+  echo "  7) Скачать прошивку (darkxst: Sonoff ZBDongle-E и др.) и сравнить с профилем модуля — без записи"
+  echo "  8) Скорость моста (115200 / 230400 / 460800)"
+  echo "  9) Сравнить любой .gbl с профилем модуля"
+  echo "  0) Назад"
+  case "$(ask "Выбор" 1)" in
+    1) zb_status ;; 2) zb_enable_bridge ;; 3) zb_restore_vendor ;; 4) zb_mqtt_help ;;
+    5) zb_fw_backup ;; 6) zb_flash_file ;; 7) zb_fw_catalog ;; 8) zb_baud_menu ;;
+    9) local gf; gf=$(ask "Путь к .gbl"); zb_fw_compare "${gf/#\~/$HOME}" ;;
+    *) return ;;
+  esac
+}
+
+# =============================================================================
+#  5. README
+# =============================================================================
+menu_readme() {
+  local src="$SCRIPT_DIR/README.ru.md" out="$WORKDIR/README.md" dev="$WORKDIR/README-device.md"
+  if [[ -f "$src" ]]; then cp -f "$src" "$out"; else warn "README.ru.md не найден рядом со скриптом ($SCRIPT_DIR)."; fi
+  {
+    echo "# Моя панель SMT156 — данные последней диагностики"
+    echo
+    if [[ -f "$WORKDIR/diag-latest/summary.md" ]]; then sed '1d' "$WORKDIR/diag-latest/summary.md"
+    else echo "Диагностика ещё не запускалась: меню 4 → 1."; fi
+    echo
+    echo "## Бэкапы"
+    ls -1dt "$WORKDIR"/backup-* 2>/dev/null | while read -r b; do echo "- $(basename "$b") — $(du -sh "$b" | cut -f1)"; done
+    echo
+    echo "Конфигурация: PANEL_IP=${PANEL_IP:-?}, HA_URL=$HA_URL"
+  } > "$dev"
+  ok "Общий README: $out"; ok "README по вашей панели: $dev"
+  yes_no "Открыть README сейчас?" && ${PAGER:-less} "$out" "$dev"
+}
+
+# =============================================================================
+main_menu() {
+  load_conf
+  while true; do
+    echo
+    echo "${B}SMT156 сервис v$VERSION${N}   подключение: ${SERIAL:-нет}${LINK:+ ($LINK)}   папка: $WORKDIR"
+    echo "  1) Бэкап (сеть Ethernet/Wi-Fi или USB)"
+    echo "  2) Откат Panel Assistant"
+    echo "  3) Прошивка новой версией + установка Panel Assistant"
+    echo "  4) Диагностика SMT156"
+    echo "  5) README по устройству"
+    echo "  6) Zigbee → Home Assistant (ZHA или MQTT)"
+    echo "  c) Сменить подключение      q) Выход"
+    local c; read -r -p "Выбор: " c || { echo; exit 0; }   # Ctrl+D — выход
+    case "$c" in
+      1) menu_backup ;; 2) menu_rollback ;; 3) menu_flash ;; 4) menu_diag ;; 5) menu_readme ;; 6) menu_zigbee ;;
+      c|C) SERIAL=""; LINK=""; ROOT=""; connect_panel ;;
+      q|Q|0) exit 0 ;;
+      *) warn "Неизвестный пункт" ;;
+    esac
+  done
+}
+
+case "${1:-}" in
+  backup)   load_conf; menu_backup ;;
+  rollback) load_conf; menu_rollback ;;
+  flash)    load_conf; menu_flash ;;
+  diag)     load_conf; diagnostics ;;
+  zigbee)   load_conf; zigbee_info ;;
+  zha)      load_conf; menu_zigbee ;;
+  readme)   load_conf; menu_readme ;;
+  -h|--help) awk 'NR>1 && /^set -uo/ {exit} NR>1' "$0" | sed 's/^# \{0,1\}//' ;;
+  *)        main_menu ;;
+esac

@@ -1,0 +1,17 @@
+# Changelog / История изменений
+
+## 1.3 — 2026-12-06
+- EN: Zigbee menu 6 → 5 backs up module firmware info, stack configuration, CTUNE and the Zigbee network (bellows) into a module profile; 7 downloads darkxst builds and only compares them with the profile; 9 compares any `.gbl`. English version of the script and README; language switch `--lang` / `SMT156_LANG` / locale.
+- RU: Меню Zigbee 6 → 5 сохраняет данные прошивки модуля, конфигурацию стека, CTUNE и сеть Zigbee (bellows) в профиль модуля; 7 скачивает сборки darkxst и только сравнивает их с профилем; 9 сравнивает любой `.gbl`. Английская версия скрипта и README; выбор языка `--lang` / `SMT156_LANG` / локаль.
+
+## 1.2
+- EN: EFR32 flashing via universal-silabs-flasher (pipx), darkxst firmware catalog, bridge speed.
+- RU: Прошивка EFR32 через universal-silabs-flasher (pipx), каталог прошивок darkxst, скорость моста.
+
+## 1.1
+- EN: Zigbee → ZHA bridge (TCP 6638), MQTT mode, network vs USB backup comparison.
+- RU: Мост Zigbee → ZHA (TCP 6638), режим MQTT, сравнение бэкапа по сети и по USB.
+
+## 1.0
+- EN: Backup, Panel Assistant rollback, flashing, diagnostics, README.
+- RU: Бэкап, откат Panel Assistant, прошивка, диагностика, README.

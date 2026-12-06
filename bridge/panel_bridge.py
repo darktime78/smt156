@@ -1,0 +1,172 @@
+#!/data/data/com.termux/files/usr/bin/python
+# panel_bridge.py v2 — MQTT bridge for the ELC SMT156 (rk3566_t), runs in Termux on the panel.
+# Based on the vendor documentation (android13 Smart Home Interface Call):
+#   /dev/gpio_control: GPIO0 = IO-1, GPIO1 = IO-2, GPIO2 = relay 2 (IN2), GPIO3 = relay 1 (IN1)
+#   ioctl: write 0x40000000|value, read 0x80000000, argument — pointer to int gpio
+#   IR receiver: input «fdd70030.pwm»; climate: input «sun-ths» (ABS_THROTTLE) and «sun-hum» (axis 0x1d)
+import fcntl, json, os, select, struct, threading, time
+import paho.mqtt.client as mqtt
+
+# ---- settings ----------------------------------------------------------------
+BROKER = "192.168.1.10"      # Home Assistant IP (Mosquitto broker app)
+PORT = 1883
+USER = "panel"
+PASSWORD = "change-me"
+NODE = "smt156_gostinaya"
+NAME = "SMT156 Gostinaya"
+RELAYS = {1: 3, 2: 2}        # relay -> GPIO (verify by the click; {} — disable)
+IO_LINES = {1: 0, 2: 1}      # IO line -> GPIO; {} — disable
+IO_MODE = "input"            # "input" — sensor (dry contact), "output" — switch
+ENABLE_IR = True
+ENABLE_CLIMATE = False       # True only if Panel Assistant does not provide temperature/humidity
+TEMP_OFFSET = 0.0            # correction for case self-heating, °C
+POLL = 1.0                   # IO input polling, seconds
+# -----------------------------------------------------------------------------
+
+GPIO_DEV = "/dev/gpio_control"
+CMD_WRITE, CMD_READ = 0x40000000, 0x80000000
+EV_KEY, EV_ABS = 1, 3
+ABS_THROTTLE, ABS_HUM = 0x06, 0x1D
+EVENT_FMT = "qqHHi"          # struct input_event on arm64
+EVENT_SIZE = struct.calcsize(EVENT_FMT)
+BASE = f"panel/{NODE}"
+AVAIL = f"{BASE}/status"
+DEVICE = {"identifiers": [NODE], "name": NAME, "manufacturer": "ELC", "model": "SMT156"}
+gpio_lock = threading.Lock()
+gpio_fd = os.open(GPIO_DEV, os.O_RDWR) if (RELAYS or IO_LINES) else None
+OUTPUTS = dict(RELAYS)                                   # everything that can be controlled
+if IO_MODE == "output":
+    OUTPUTS.update({f"io{n}": g for n, g in IO_LINES.items()})
+
+
+def gpio_set(gpio, on):
+    with gpio_lock:
+        fcntl.ioctl(gpio_fd, CMD_WRITE | (1 if on else 0), bytearray(struct.pack("i", gpio)), True)
+
+
+def gpio_get(gpio):
+    with gpio_lock:
+        return fcntl.ioctl(gpio_fd, CMD_READ, bytearray(struct.pack("i", gpio)), True) == 1
+
+
+def key(n):
+    return f"relay{n}" if isinstance(n, int) else str(n)
+
+
+def find_input(keywords):
+    """{keyword: /dev/input/eventN} by input device name."""
+    name, found = "", {}
+    with open("/proc/bus/input/devices") as f:
+        for line in f:
+            if line.startswith("N: Name="):
+                name = line.split("=", 1)[1].strip().strip('"').lower()
+            elif line.startswith("H: Handlers="):
+                for h in line.split("=", 1)[1].split():
+                    if h.startswith("event"):
+                        for k in keywords:
+                            if k in name and k not in found:
+                                found[k] = f"/dev/input/{h}"
+    return found
+
+
+def climate_value(raw):
+    """Vendor documentation: whole units; some firmware builds report hundredths."""
+    return round(raw / 100, 1) if raw > 200 else float(raw)
+
+
+def discovery(client):
+    def pub(kind, obj, cfg):
+        cfg.update({"availability_topic": AVAIL, "device": DEVICE, "unique_id": f"{NODE}_{obj}"})
+        client.publish(f"homeassistant/{kind}/{NODE}_{obj}/config", json.dumps(cfg), retain=True)
+    for n in OUTPUTS:
+        label = f"Rele {n}" if isinstance(n, int) else f"IO-{str(n)[2:]}"
+        pub("switch", key(n), {"name": label, "command_topic": f"{BASE}/{key(n)}/set",
+                               "state_topic": f"{BASE}/{key(n)}"})
+    if IO_MODE == "input":
+        for n in IO_LINES:
+            pub("binary_sensor", f"io{n}", {"name": f"IO-{n}", "state_topic": f"{BASE}/io{n}"})
+    if ENABLE_IR:
+        pub("sensor", "ir", {"name": "IR kod", "state_topic": f"{BASE}/ir",
+                             "value_template": "{{ value_json.code }}", "icon": "mdi:remote"})
+    if ENABLE_CLIMATE:
+        for k, unit in (("temperature", "°C"), ("humidity", "%")):
+            pub("sensor", k, {"name": k.capitalize(), "state_topic": f"{BASE}/{k}",
+                              "unit_of_measurement": unit, "device_class": k,
+                              "state_class": "measurement"})
+
+
+def publish_outputs(client):
+    for n, g in OUTPUTS.items():
+        client.publish(f"{BASE}/{key(n)}", "ON" if gpio_get(g) else "OFF", retain=True)
+
+
+def on_connect(client, userdata, flags, reason_code, properties):
+    client.publish(AVAIL, "online", retain=True)
+    discovery(client)
+    for n in OUTPUTS:
+        client.subscribe(f"{BASE}/{key(n)}/set")
+    publish_outputs(client)
+
+
+def on_message(client, userdata, msg):
+    for n, g in OUTPUTS.items():
+        if msg.topic == f"{BASE}/{key(n)}/set":
+            gpio_set(g, msg.payload.decode().upper() == "ON")
+            time.sleep(0.05)
+            publish_outputs(client)
+
+
+def io_loop(client):
+    last = {}
+    while True:
+        for n, g in IO_LINES.items():
+            v = "ON" if gpio_get(g) else "OFF"
+            if last.get(n) != v:
+                client.publish(f"{BASE}/io{n}", v, retain=True)
+                last[n] = v
+        time.sleep(POLL)
+
+
+def input_loop(client):
+    wanted = (["pwm"] if ENABLE_IR else []) + (["sun-ths", "sun-hum"] if ENABLE_CLIMATE else [])
+    fds = {}
+    for k, path in find_input(wanted).items():
+        try:
+            fds[os.open(path, os.O_RDONLY)] = k
+            print(f"reading {k}: {path}")
+        except PermissionError:
+            print(f"no access to {path} ({k})")
+    while fds:
+        ready, _, _ = select.select(list(fds), [], [])
+        for fd in ready:
+            data = os.read(fd, EVENT_SIZE * 16)
+            for i in range(0, len(data) - EVENT_SIZE + 1, EVENT_SIZE):
+                _, _, etype, code, value = struct.unpack(EVENT_FMT, data[i:i + EVENT_SIZE])
+                kind = fds[fd]
+                if kind == "pwm" and etype == EV_KEY and value == 1:
+                    client.publish(f"{BASE}/ir", json.dumps({"code": code, "ts": time.time()}))
+                elif kind == "sun-ths" and etype == EV_ABS and code == ABS_THROTTLE:
+                    client.publish(f"{BASE}/temperature", round(climate_value(value) + TEMP_OFFSET, 1), retain=True)
+                elif kind == "sun-hum" and etype == EV_ABS and code == ABS_HUM:
+                    client.publish(f"{BASE}/humidity", climate_value(value), retain=True)
+
+
+def main():
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=NODE)
+    client.username_pw_set(USER, PASSWORD)
+    client.will_set(AVAIL, "offline", retain=True)
+    client.on_connect = on_connect
+    client.on_message = on_message
+    client.connect(BROKER, PORT, keepalive=30)
+    threading.Thread(target=input_loop, args=(client,), daemon=True).start()
+    if IO_MODE == "input" and IO_LINES:
+        threading.Thread(target=io_loop, args=(client,), daemon=True).start()
+    client.loop_start()
+    while True:                  # every 30 s re-sync outputs (switching from other apps)
+        time.sleep(30)
+        if client.is_connected() and OUTPUTS:
+            publish_outputs(client)
+
+
+if __name__ == "__main__":
+    main()

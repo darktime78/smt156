@@ -1,0 +1,1510 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  smt156.sh — service script for the ELC SMT156 wall panel (RK3566, rk3566_t)
+#  Arch Linux. Panel connection: Ethernet / Wi-Fi (ADB over network) or USB.
+#
+#   1) Backup              — over network or USB (ADB + root), or USB in Loader mode
+#   2) Panel Assistant rollback — remove PA, restore stock launcher, restore partitions
+#   3) Firmware flashing + Panel Assistant install
+#   4) SMT156 diagnostics   — collect everything needed for further setup (./smt156.sh zigbee — Zigbee gateway)
+#   5) Device README
+#   6) Zigbee → Home Assistant — EFR32 bridge for ZHA (EZSP over TCP), MQTT mode, module firmware
+#
+#  Dependencies: sudo pacman -S --needed android-tools android-udev gptfdisk zstd pv mosquitto curl python-pipx
+#                pipx install universal-silabs-flasher  (Zigbee module firmware, menu 6)
+#                yay -S rkdeveloptool-git           (backup/flashing in Loader mode)
+#  Work folder: $SMT156_DIR (default ~/smt156)
+#  Language: ./smt156.sh --lang ru  or  SMT156_LANG=ru — Russian version (smt156.ru.sh)
+# =============================================================================
+set -uo pipefail
+
+VERSION="1.3"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
+THIS_LANG=en
+if [[ "${1:-}" == --lang ]]; then SMT156_LANG="${2:-}"; shift 2 || shift
+elif [[ "${1:-}" == --lang=* ]]; then SMT156_LANG="${1#--lang=}"; shift; fi
+if [[ -z "${SMT156_LANG:-}" ]]; then
+  case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in ru*|uk*|be*|kk*) SMT156_LANG=ru ;; *) SMT156_LANG=en ;; esac
+fi
+export SMT156_LANG
+if [[ "$SMT156_LANG" != "$THIS_LANG" ]]; then
+  case "$SMT156_LANG" in en) _other="$SCRIPT_DIR/smt156.sh" ;; ru) _other="$SCRIPT_DIR/smt156.ru.sh" ;; *) _other="" ;; esac
+  [[ -n "$_other" && -f "$_other" ]] && exec bash "$_other" "$@"
+fi
+WORKDIR="${SMT156_DIR:-$HOME/smt156}"
+CONF="$WORKDIR/smt156.conf"
+ADB_PORT=5555
+SERIAL=""          # adb serial (USB) or ip:port (network)
+LINK=""            # usb | net
+ROOT=""            # adbroot | su0 | suc | none
+PANEL_IP=""
+HA_URL="http://homeassistant.local:8123"
+PA_PATTERN='paneld|panelassistant|panel_assistant|panel\.assistant'
+REMOVED=" "        # packages removed in this session (do not offer reinstall)
+mkdir -p "$WORKDIR"
+
+# ---------------------------------------------------------------- styling
+if [[ -t 1 ]]; then B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; C=$'\e[36m'; N=$'\e[0m'
+else B=""; G=""; Y=""; R=""; C=""; N=""; fi
+say()  { printf '\n%s==> %s%s\n' "$B$C" "$*" "$N"; }
+ok()   { printf '%s[OK]%s %s\n' "$G" "$N" "$*"; }
+warn() { printf '%s[!]%s  %s\n' "$Y" "$N" "$*"; }
+err()  { printf '%s[x]%s  %s\n' "$R" "$N" "$*" >&2; }
+pause(){ read -r -p "Press Enter to continue… " _; }
+ask()  { local p="$1" d="${2:-}" a; read -r -p "$p${d:+ [$d]}: " a; printf '%s' "${a:-$d}"; }
+yes_no(){ local a; read -r -p "$1 [y/N] " a; [[ "${a,,}" == y* || "${a,,}" == д* ]]; }
+confirm_word(){ local a; warn "$1"; read -r -p "To confirm, type ${B}YES${N}: " a; [[ "$a" == "YES" ]]; }
+have() { command -v "$1" >/dev/null 2>&1; }
+stamp(){ date +%Y%m%d-%H%M%S; }
+
+need() { # need <command> <package/hint>
+  have "$1" && return 0
+  err "Not found: $1. Install: $2"; return 1
+}
+
+load_conf() { [[ -f "$CONF" ]] && source "$CONF"; return 0; }
+save_conf() {
+  cat > "$CONF" <<EOF
+PANEL_IP="${PANEL_IP}"
+HA_URL="${HA_URL}"
+EOF
+}
+
+# ------------------------------------------------------------- ADB connection
+a()   { adb -s "$SERIAL" "$@"; }
+ash() { adb -s "$SERIAL" shell "$@" 2>/dev/null | tr -d '\r'; }
+
+adb_alive() { [[ -n "$SERIAL" ]] && [[ "$(adb -s "$SERIAL" get-state 2>/dev/null)" == "device" ]]; }
+
+connect_usb() {
+  say "USB connection"
+  echo "On the panel: Settings → About tablet → tap «Build number» 7× → Developer options → «USB debugging»."
+  echo "Connect a USB-C data cable and accept the key prompt on the panel screen."
+  adb start-server >/dev/null 2>&1
+  if ! timeout 90 adb wait-for-usb-device 2>/dev/null; then
+    err "Panel did not appear on USB within 90 s (check the cable, USB mode «Device», debugging)."; return 1
+  fi
+  SERIAL=$(adb devices | awk 'NR>1 && $2=="device" && $1 !~ /:/ {print $1; exit}')
+  [[ -n "$SERIAL" ]] || { err "Device not authorized — accept debugging on the panel screen."; return 1; }
+  LINK=usb; ok "USB: $SERIAL"
+  local ip; ip=$(panel_ip)
+  if [[ -n "$ip" ]]; then
+    PANEL_IP="$ip"; save_conf
+    if yes_no "Enable ADB over network ($ip:$ADB_PORT) to work without the cable from now on?"; then
+      enable_net_adb
+    fi
+  fi
+  return 0
+}
+
+connect_net() {
+  local ip; ip=$(ask "Panel IP address" "$PANEL_IP")
+  [[ -n "$ip" ]] || { err "No IP given"; return 1; }
+  if ! ping -c1 -W2 "$ip" >/dev/null 2>&1; then warn "$ip does not answer ping (may be normal) — trying ADB…"; fi
+  adb start-server >/dev/null 2>&1
+  if adb connect "$ip:$ADB_PORT" 2>&1 | grep -qE "connected to|already connected"; then
+    sleep 1; SERIAL="$ip:$ADB_PORT"
+    if adb_alive; then LINK=net; PANEL_IP="$ip"; save_conf; ok "Network: $SERIAL"; return 0; fi
+    warn "Connected, but the device is not authorized — accept debugging on the panel screen."
+    sleep 8; adb_alive && { LINK=net; PANEL_IP="$ip"; save_conf; ok "Network: $SERIAL"; return 0; }
+  fi
+  err "ADB over network at $ip:$ADB_PORT is unavailable."
+  echo "    Network ADB is turned off after a panel reboot. Enable it once over USB."
+  return 1
+}
+
+connect_panel() { # connect_panel [usb]  — ensures a live ADB connection
+  adb_alive && [[ "${1:-}" != usb || "$LINK" == usb ]] && return 0
+  need adb "sudo pacman -S android-tools android-udev" || return 1
+  if [[ "${1:-}" == usb ]]; then connect_usb; return; fi
+  echo "How is the panel connected?"
+  echo "  1) Network — Ethernet/PoE or Wi-Fi (network ADB must be enabled)"
+  echo "  2) USB"
+  local c; c=$(ask "Choice" "$([[ -n "$PANEL_IP" ]] && echo 1 || echo 2)")
+  case "$c" in
+    1) connect_net || { yes_no "Connect over USB instead of network?" && connect_usb; } ;;
+    *) connect_usb ;;
+  esac
+}
+
+panel_ip() {
+  ash ip -4 -o addr show | awk '$2 ~ /^(eth|wlan)/ {split($4,x,"/"); print x[1]; exit}'
+}
+
+enable_net_adb() {
+  local ip; ip=$(panel_ip)
+  [[ -n "$ip" ]] || { err "The panel has no IP address (connect Ethernet or Wi-Fi)."; return 1; }
+  a tcpip "$ADB_PORT" >/dev/null 2>&1; sleep 3
+  if adb connect "$ip:$ADB_PORT" 2>&1 | grep -qE "connected"; then
+    PANEL_IP="$ip"; save_conf; ok "ADB over network: $ip:$ADB_PORT (turns off after a panel reboot)"
+  else warn "Could not connect to $ip:$ADB_PORT"; fi
+}
+
+# ------------------------------------------------------------------- root
+detect_root() {
+  [[ -n "$ROOT" ]] && return 0
+  if [[ "$(ash id -u)" == "0" ]]; then ROOT=adbroot
+  elif [[ "$(ash 'echo id -u | su 0 sh' 2>/dev/null)" == "0" ]]; then ROOT=su0
+  elif [[ "$(ash "su -c 'id -u'" 2>/dev/null)" == "0" ]]; then ROOT=suc
+  elif [[ "$(ash getprop ro.debuggable)" == "1" ]]; then
+    a root >/dev/null 2>&1; sleep 4
+    if [[ "$LINK" == net ]]; then adb connect "$SERIAL" >/dev/null 2>&1; sleep 2; fi
+    timeout 30 adb -s "$SERIAL" wait-for-device 2>/dev/null
+    [[ "$(ash id -u)" == "0" ]] && ROOT=adbroot || ROOT=none
+  else ROOT=none; fi
+  case "$ROOT" in
+    none) warn "Root unavailable: full network backup is impossible (use Loader mode over USB)." ;;
+    *)    ok "Root: $ROOT" ;;
+  esac
+}
+# run a command as root and return text
+rsh() {
+  local b; b=$(printf '%s' "$1" | base64 -w0)
+  case "$ROOT" in
+    adbroot) ash "$1" ;;
+    su0)     ash "echo $b | base64 -d | su 0 sh" ;;
+    suc)     ash "echo $b | base64 -d | su -c sh" ;;
+    *)       return 1 ;;
+  esac
+}
+# run a command as root and return raw bytes (for dd)
+rexec_out() {
+  local b; b=$(printf '%s' "$1" | base64 -w0)
+  case "$ROOT" in
+    adbroot) adb -s "$SERIAL" exec-out "$1" ;;
+    su0)     adb -s "$SERIAL" exec-out "echo $b | base64 -d | su 0 sh" ;;
+    suc)     adb -s "$SERIAL" exec-out "echo $b | base64 -d | su -c sh" ;;
+    *)       return 1 ;;
+  esac
+}
+
+# ---------------------------------------------------------- rkdeveloptool / Loader
+rk_check() {
+  need rkdeveloptool "yay -S rkdeveloptool-git" || return 1
+  if ! rkdeveloptool -h 2>&1 | grep -q "ReadLBA"; then
+    err "rkdeveloptool with long commands (pine64) is installed. rkdeveloptool-git (AUR) is required."; return 1
+  fi
+}
+wait_loader() {
+  local i
+  for i in $(seq 1 60); do
+    if rkdeveloptool ld 2>/dev/null | grep -qE "Mode=(Loader|Maskrom)"; then
+      rkdeveloptool ld 2>/dev/null | grep -q "Mode=Maskrom" && warn "Device is in MaskROM mode (not Loader)!"
+      ok "$(rkdeveloptool ld 2>/dev/null | head -1)"; return 0
+    fi
+    sleep 1
+  done
+  err "Panel did not enter Loader mode within 60 s."; return 1
+}
+to_loader() {
+  rk_check || return 1
+  if rkdeveloptool ld 2>/dev/null | grep -q "Mode="; then ok "Panel is already in Loader/MaskROM mode"; return 0; fi
+  say "Switching the panel to Loader mode (USB cable must be connected to the PC)"
+  if adb_alive; then a reboot loader >/dev/null 2>&1
+  else connect_panel usb && a reboot loader >/dev/null 2>&1; fi
+  SERIAL=""; LINK=""; ROOT=""
+  wait_loader
+}
+
+byname() { # ls -l /dev/block/by-name (as root if unreadable without it)
+  local o; o=$(ash 'ls -l /dev/block/by-name/')
+  if ! grep -q -- '->' <<<"$o" && [[ -n "$ROOT" && "$ROOT" != none ]]; then o=$(rsh 'ls -l /dev/block/by-name/'); fi
+  printf '%s\n' "$o" | grep -vE ' mmcblk[0-9]+(boot[0-9]+|rpmb)? -> '   # skip whole-disk links
+}
+latest_backup() { ls -1dt "$WORKDIR"/backup-* 2>/dev/null | head -1; }
+pick_backup() {
+  local list i=1 d sel
+  mapfile -t list < <(ls -1dt "$WORKDIR"/backup-* 2>/dev/null)
+  ((${#list[@]})) || { err "No backups in $WORKDIR."; return 1; }
+  echo "Backups:" >&2
+  for d in "${list[@]}"; do printf '  %d) %s  %s  [%s]\n' "$i" "$(basename "$d")" "$(du -sh "$d" 2>/dev/null | cut -f1)" "$(backup_method "$d" || true)" >&2; ((i++)); done
+  sel=$(ask "Number" 1)
+  [[ "$sel" =~ ^[0-9]+$ ]] && (( sel>=1 && sel<=${#list[@]} )) || { err "Invalid choice"; return 1; }
+  printf '%s' "${list[sel-1]}"
+}
+
+# =============================================================================
+#  1. BACKUP
+# =============================================================================
+backup_compare() {
+  cat <<EOF
+${B}Backup over network (ADB + root) vs USB (Loader mode) — the difference${N}
+
+                         Network / USB via ADB          USB in Loader mode
+  What is read           whole eMMC, sector 0 → end     whole eMMC, sector 0 → end
+  Bootloader, GPT,       yes                            yes
+   serial number, MAC
+  mmcblk*boot0/boot1     yes (separate files)           no
+  Android during         running                        powered off
+   reading
+  System partitions      exact copy (read-only)         exact copy
+   boot, super, vbmeta,
+   dtbo, recovery, uboot
+  userdata, metadata,    live snapshot: unfinished      exact copy
+   cache, misc           writes possible
+  Root                   required (su is in firmware)   not required
+  Speed (~29 GiB)        Wi-Fi: an hour or more;        USB 2.0: ~30–60 min
+                         Ethernet is faster
+  Verification           size + SHA-256 of small        image size
+                         partitions
+
+Bottom line: for a firmware rollback the network backup is complete — everything needed to boot is
+copied exactly. Only data differs (userdata etc.): when restoring from a "live" snapshot the
+file system may need a check and the latest changes may be lost
+(a rollback usually wipes userdata with a factory reset anyway).
+
+Recommendation: once — a reference backup over USB in Loader mode (before any changes);
+after that — over the network before each step. Before a network backup close apps on the panel
+and use Ethernet: if Wi-Fi drops the image will be incomplete (the script checks this).
+EOF
+}
+
+mark_backup() { # mark_backup <dir> <adb-live|loader|light>
+  local d="$1" m="$2"
+  {
+    echo "method=$m"
+    echo "date=$(date '+%F %T')"
+    echo "link=${LINK:-?}"
+    echo "root=${ROOT:-?}"
+    case "$m" in
+      adb-live) echo "note=Taken on running Android: system partitions exact, userdata/metadata/cache/misc — live snapshot" ;;
+      loader)   echo "note=Taken in Loader mode: Android off, fully consistent copy" ;;
+      light)    echo "note=Light backup: properties, APKs, settings only — no memory image" ;;
+    esac
+  } > "$d/backup-method.txt"
+}
+backup_method() { sed -n 's/^method=//p' "$1/backup-method.txt" 2>/dev/null; }
+
+backup_light() { # backup_light <dir>  — no root: properties, packages, APKs, settings
+  local d="$1"; mkdir -p "$d/apk"
+  say "Light backup (no root): properties, packages, stock APKs, settings"
+  ash getprop > "$d/getprop.txt"
+  ash pm list packages -f > "$d/packages.txt"
+  ash pm list packages -3 > "$d/packages-3rd.txt"
+  byname > "$d/by-name.txt"
+  ash cat /proc/partitions > "$d/partitions.txt"
+  ash cmd package resolve-activity -c android.intent.category.HOME -a android.intent.action.MAIN > "$d/home-launcher.txt"
+  for ns in global secure system; do ash settings list "$ns" > "$d/settings-$ns.txt"; done
+  local p f
+  while read -r p; do
+    p=${p#package:}; [[ -z "$p" ]] && continue
+    [[ "$p" =~ $PA_PATTERN ]] && continue
+    for f in $(ash pm path "$p" | cut -d: -f2); do
+      a pull "$f" "$d/apk/${p}__$(basename "$f")" >/dev/null 2>&1 && printf '.'
+    done
+  done < "$d/packages-3rd.txt"
+  echo; ok "Third-party/stock APKs: $(ls "$d/apk" | wc -l) files"
+  echo "Don't forget to back up Panel Assistant settings (.hpb): http://${PANEL_IP:-IP}:8888/ → Install → Backup"
+}
+
+backup_adb_full() { # over network or USB, root required
+  local d="$1"
+  detect_root
+  [[ "$ROOT" == none ]] && { err "Root is required (su or adb root). Use «Loader over USB»."; return 1; }
+  local first disk disk_name size
+  first=$(byname | awk '/->/ {print $NF; exit}')
+  disk=${first%p[0-9]*}; disk_name=$(basename "$disk")
+  size=$(( $(num "$(ash cat "/sys/block/$disk_name/size")") * 512 ))
+  (( size > 0 )) || { err "Could not determine eMMC size"; return 1; }
+  ok "eMMC: $disk ($((size/1024/1024)) MiB)"
+  echo "What to save?"
+  echo "  1) Whole eMMC as one image (as in Loader mode; ~$((size/1024/1024/1024)) GiB)"
+  echo "  2) Partitions separately (except userdata)"
+  echo "  3) Both"
+  local c; c=$(ask "Choice" 3)
+  [[ "$LINK" == net ]] && warn "Over Wi-Fi a full image takes an hour or more; over Ethernet/USB it is faster."
+  echo "The backup is taken on running Android: system partitions will be exact, userdata/metadata —"
+  echo "a live snapshot. A fully consistent copy is only possible in Loader mode (menu 1 → 2)."
+  if yes_no "Stop third-party apps during the backup (cleaner data snapshot)?"; then
+    local p3
+    for p3 in $(ash pm list packages -3 | cut -d: -f2); do
+      [[ "$p3" =~ $PA_PATTERN ]] && continue
+      ash am force-stop "$p3"
+    done
+    ok "Third-party apps stopped"
+  fi
+  rsh sync >/dev/null 2>&1 && ok "Write buffers flushed to disk (sync)"
+  mark_backup "$d" adb-live
+  local meter="cat"; have pv && meter="pv"
+  mkdir -p "$d/parts"
+  if [[ "$c" == 1 || "$c" == 3 ]]; then
+    say "Reading the whole eMMC → smt156-full.img"
+    if [[ $meter == pv ]]; then rexec_out "dd if=$disk bs=4194304 2>/dev/null" | pv -s "$size" > "$d/smt156-full.img"
+    else rexec_out "dd if=$disk bs=4194304 2>/dev/null" > "$d/smt156-full.img"; fi
+    local got; got=$(stat -c %s "$d/smt156-full.img")
+    [[ "$got" -eq "$size" ]] && ok "Full image: $got bytes" || err "Size mismatch: $got of $size — repeat."
+    rsh "ls -l /dev/block/${disk_name}boot0 /dev/block/${disk_name}boot1 2>/dev/null" | grep -q boot0 && {
+      for bp in boot0 boot1; do rexec_out "dd if=/dev/block/${disk_name}$bp bs=1048576 2>/dev/null" > "$d/emmc-$bp.img"; done
+      ok "eMMC hardware boot areas: emmc-boot0/1.img"; }
+  fi
+  if [[ "$c" == 2 || "$c" == 3 ]]; then
+    say "Reading partitions"
+    local name target psize rsum lsum
+    while read -r name target; do
+      [[ "$name" == userdata ]] && continue
+      psize=$(num "$(rsh "blockdev --getsize64 $target")")
+      printf '  %-14s %8s MiB ' "$name" "$(( psize/1024/1024 ))"
+      rexec_out "dd if=$target bs=4194304 2>/dev/null" > "$d/parts/$name.img"
+      [[ "$(stat -c %s "$d/parts/$name.img")" -eq "$psize" ]] || printf '%s' "${Y}size mismatch ${N}"
+      if (( psize < 600*1024*1024 )); then
+        rsum=$(rsh "sha256sum $target" | cut -d' ' -f1); lsum=$(sha256sum "$d/parts/$name.img" | cut -d' ' -f1)
+        [[ "$rsum" == "$lsum" ]] && echo "${G}ok${N}" || echo "${R}hash mismatch${N}"
+      else echo "(no hash check)"; fi
+    done < <(byname | awk '/->/ {print $(NF-2), $NF}')
+  fi
+  echo "Note: userdata and metadata are read live (mounted). For an exact copy use a Loader-mode backup."
+}
+
+backup_loader() { # USB, Loader mode, no root needed
+  local d="$1"
+  to_loader || return 1
+  rkdeveloptool rfi | tee "$d/flash-info.txt"
+  rkdeveloptool ppt | tee "$d/partition-table.txt"
+  local sectors; sectors=$(grep -oE '[0-9]+ Sectors' "$d/flash-info.txt" | head -1 | cut -d' ' -f1)
+  if [[ -z "$sectors" ]]; then
+    sectors=$(ask "Could not read the sector count. Enter it manually (Flash Size in sectors)")
+  fi
+  [[ "$sectors" =~ ^[0-9]+$ ]] || { err "No sector count"; return 1; }
+  say "Reading the whole eMMC: $sectors sectors (~$((sectors/2048)) MiB). Do not touch the cable."
+  rkdeveloptool rl 0 "$sectors" "$d/smt156-full.img" || { err "Read error"; return 1; }
+  local got; got=$(stat -c %s "$d/smt156-full.img")
+  [[ "$got" -eq $((sectors*512)) ]] && ok "Full image: $got bytes" || err "Size $got ≠ $((sectors*512))"
+  mark_backup "$d" loader
+  rkdeveloptool rd >/dev/null 2>&1; ok "Panel is rebooting into Android"
+}
+
+split_image() { # split the full image into partitions using GPT
+  local d="$1" img="$1/smt156-full.img"
+  [[ -f "$img" ]] || return 0
+  need sgdisk "sudo pacman -S gptfdisk" || return 0
+  sgdisk -p "$img" > "$d/gpt.txt" 2>&1 && ok "GPT table is readable" || { err "GPT unreadable — incomplete image?"; return 1; }
+  yes_no "Split the full image into separate partitions (needs sudo and as much free space again)?" || return 0
+  local loop dev name
+  loop=$(sudo losetup -Pf --show -r "$img") || return 1
+  mkdir -p "$d/parts"
+  for dev in "${loop}"p*; do
+    name=$(lsblk -no PARTLABEL "$dev"); [[ -z "$name" ]] && continue
+    [[ -f "$d/parts/$name.img" ]] && continue
+    sudo dd if="$dev" of="$d/parts/$name.img" bs=4M status=none && printf '  %s\n' "$name"
+  done
+  sudo chown -R "$(id -un)": "$d/parts"; sudo losetup -d "$loop"
+}
+
+finish_backup() {
+  local d="$1"
+  say "Checksums"
+  ( cd "$d" && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt )
+  [[ -f "$d/backup-method.txt" ]] || mark_backup "$d" light
+  ok "Backup: $d ($(du -sh "$d" | cut -f1)), method: $(backup_method "$d")"
+  sed -n 's/^note=/    /p' "$d/backup-method.txt"
+  echo "Keep 2 copies on different media. The image holds personal data and Wi-Fi passwords: do not publish it."
+}
+
+menu_backup() {
+  local d; d="$WORKDIR/backup-$(stamp)"
+  echo "${B}1. Backup${N}"
+  echo "  1) Over network or USB via ADB (root required) — whole eMMC; data read live"
+  echo "  2) USB in Loader mode (no root) — whole eMMC, fully consistent copy"
+  echo "  3) Light backup only (no root): properties, APKs, settings"
+  echo "  4) How methods 1 and 2 differ"
+  echo "  0) Back"
+  case "$(ask "Choice" 1)" in
+    1) connect_panel || return; mkdir -p "$d"; backup_light "$d"; backup_adb_full "$d"; split_image "$d"; finish_backup "$d" ;;
+    2) connect_panel usb || return; mkdir -p "$d"; backup_light "$d"; backup_loader "$d"; split_image "$d"; finish_backup "$d" ;;
+    3) connect_panel || return; mkdir -p "$d"; backup_light "$d"; finish_backup "$d" ;;
+    4) backup_compare; pause; menu_backup ;;
+    *) return ;;
+  esac
+}
+
+# =============================================================================
+#  2. PANEL ASSISTANT ROLLBACK
+# =============================================================================
+restore_launcher() {
+  local b; b=$(latest_backup)
+  local f="$b/home-launcher.txt" pkg act
+  if [[ -f "$f" ]]; then
+    pkg=$(grep -m1 -oE 'packageName=[^ ]+' "$f" | cut -d= -f2)
+    act=$(grep -m1 -oE ' name=[^ ]+' "$f" | cut -d= -f2)
+  fi
+  [[ "${pkg:-}" =~ $PA_PATTERN ]] && { warn "Panel Assistant was already the launcher in the backup"; pkg=""; }
+  if [[ -z "${pkg:-}" || -z "${act:-}" ]]; then
+    warn "Stock launcher not found in the backup. Options:"
+    ash 'cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME' | grep / | sed 's/^/    /'
+    local comp; comp=$(ask "Enter the launcher component (package/activity) or leave empty to skip")
+    [[ -z "$comp" ]] && return 0
+    pkg=${comp%%/*}; act=${comp#*/}
+  fi
+  [[ "$act" == .* ]] && act="$pkg$act"
+  if ash pm list packages | grep -q "package:$pkg\$"; then
+    ash cmd package set-home-activity "$pkg/$act" && ok "Home screen: $pkg/$act"
+  else
+    local apk; apk=$(ls "$b"/apk/"${pkg}"__*.apk 2>/dev/null)
+    if [[ -n "$apk" ]]; then a install-multiple -r $apk && ash cmd package set-home-activity "$pkg/$act" && ok "Launcher reinstalled"
+    else warn "Package $pkg is neither on the panel nor in the backup."; fi
+  fi
+}
+
+reinstall_vendor_apks() {
+  local b; b=$(latest_backup); [[ -d "$b/apk" ]] || return 0
+  local p apks
+  while read -r p; do
+    p=${p#package:}; [[ -z "$p" || "$REMOVED" == *" $p "* || "$p" =~ $PA_PATTERN ]] && continue
+    ash pm list packages | grep -q "package:$p\$" && continue
+    apks=$(ls "$b"/apk/"${p}"__*.apk 2>/dev/null); [[ -z "$apks" ]] && continue
+    yes_no "Package $p is missing — install from the backup?" && a install-multiple -r $apks
+  done < "$b/packages-3rd.txt"
+}
+
+rollback_pa() {
+  connect_panel || return
+  say "Removing Panel Assistant"
+  local pkgs p
+  pkgs=$(ash pm list packages | grep -iE "$PA_PATTERN" | cut -d: -f2)
+  if [[ -z "$pkgs" ]]; then ok "No Panel Assistant packages found"
+  else
+    echo "$pkgs" | sed 's/^/    /'
+    if yes_no "Remove these packages?"; then
+      for p in $pkgs; do
+        REMOVED+="$p "
+        a uninstall "$p" 2>&1 | grep -q Success && ok "Removed $p" || {
+          warn "$p cannot be removed normally (system app?) — disabling for user 0"
+          ash pm uninstall --user 0 "$p"; }
+      done
+    fi
+  fi
+  local extra; extra=$(ash pm list packages | grep -iE 'wallpanelcontrol|com\.termux|\.ava|knoop7' | cut -d: -f2)
+  if [[ -n "$extra" ]]; then
+    echo "Additional apps from the guide were found:"; echo "$extra" | sed 's/^/    /'
+    if yes_no "Remove them too?"; then for p in $extra; do REMOVED+="$p "; a uninstall "$p" >/dev/null 2>&1 && ok "Removed $p"; done; fi
+  fi
+  restore_launcher
+  reinstall_vendor_apks
+  echo
+  echo "Left to do in Home Assistant: Settings → Devices & services → Panel Assistant → panel → ⋮ → Delete."
+  echo "If you installed the bridge/WallPanelControl, delete their MQTT/integration devices there as well."
+}
+
+restore_partitions() {
+  local b; b=$(pick_backup) || return
+  local parts="$b/parts"
+  [[ -d "$parts" ]] || { err "The backup has no parts/ folder (split the image: menu 1 → split)."; split_image "$b"; [[ -d "$parts" ]] || return; }
+  ( cd "$b" && sha256sum -c --quiet SHA256SUMS.txt ) && ok "Backup checksums are OK" || { err "Backup is corrupted!"; return 1; }
+  local default="boot dtbo vbmeta recovery misc super" list=() n
+  for n in $default; do [[ -f "$parts/$n.img" ]] && list+=("$n"); done
+  echo "Partitions to be written: ${list[*]}"
+  echo "Optionally you can restore data «as at backup time»: metadata + userdata (only to THIS same panel)."
+  local withdata=no; yes_no "Restore metadata and userdata as well?" && withdata=yes
+  if [[ $withdata == yes && "$(backup_method "$b")" == adb-live ]]; then
+    warn "metadata and userdata in this backup were taken on a running panel (live)."
+    warn "A file system check at boot and loss of the latest changes are possible."
+    yes_no "Restore the data from this backup anyway?" || withdata=no
+  fi
+  [[ $withdata == yes ]] && for n in metadata userdata; do [[ -f "$parts/$n.img" ]] && list+=("$n"); done
+  confirm_word "Writing partitions ${list[*]} to the panel. Bootloader and partition table are not touched." || return
+  to_loader || return
+  for n in "${list[@]}"; do
+    printf '  %-10s ' "$n"; rkdeveloptool wlx "$n" "$parts/$n.img" >/dev/null 2>&1 && echo "${G}ok${N}" || echo "${R}ERROR${N}"
+  done
+  rkdeveloptool rd >/dev/null 2>&1; ok "Rebooting. If it hangs on the logo — recovery → Wipe data."
+}
+
+restore_full_image() {
+  local b; b=$(pick_backup) || return
+  local img="$b/smt156-full.img"
+  [[ -f "$img" ]] || { err "The backup has no smt156-full.img"; return 1; }
+  warn "Last resort: writing the whole eMMC from sector 0 in Loader mode."
+  warn "Use only if the partition table changed and per-partition restore is impossible."
+  [[ "$(backup_method "$b")" == adb-live ]] && warn "The image was taken over the network on a running panel: the system part is exact, userdata is a live snapshot (a data reset may be needed after writing)."
+  confirm_word "Overwrite ALL panel memory with $(basename "$b")/smt156-full.img?" || return
+  to_loader || return
+  rkdeveloptool wl 0 "$img" && ok "Written" || err "Write error"
+  rkdeveloptool rd >/dev/null 2>&1
+}
+
+factory_reset() {
+  connect_panel || return
+  warn "An Android reset wipes userdata: apps, Wi-Fi, settings."
+  yes_no "Reboot the panel into recovery for a reset?" || return
+  a reboot recovery
+  echo "In the recovery menu: use the buttons/touch to choose «Wipe data/factory reset» → Yes → «Reboot system now»."
+}
+
+menu_rollback() {
+  echo "${B}2. Panel Assistant rollback${N}"
+  echo "  1) Remove Panel Assistant and restore the stock launcher (no reflashing)"
+  echo "  2) Factory reset Android (recovery)"
+  echo "  3) Restore system partitions from a backup (USB, Loader mode)"
+  echo "  4) Write the full eMMC image from a backup (last resort)"
+  echo "  0) Back"
+  case "$(ask "Choice" 1)" in
+    1) rollback_pa ;; 2) factory_reset ;; 3) restore_partitions ;; 4) restore_full_image ;; *) return ;;
+  esac
+}
+
+# =============================================================================
+#  3. FIRMWARE + PANEL ASSISTANT INSTALL
+# =============================================================================
+FW_FILE=""; FW_OUT=""
+rk_tools() { # finds img_unpack / afptool, builds them if wanted
+  local t="$WORKDIR/tools/rk2918_tools"
+  if have afptool && have img_unpack; then IMG_UNPACK=img_unpack; AFPTOOL=afptool; return 0; fi
+  if [[ -x "$t/afptool" && -x "$t/img_unpack" ]]; then IMG_UNPACK="$t/img_unpack"; AFPTOOL="$t/afptool"; return 0; fi
+  warn "No afptool/img_unpack to unpack Rockchip firmware."
+  yes_no "Download and build rk2918_tools in $t?" || return 1
+  need git "sudo pacman -S git" && need make "sudo pacman -S base-devel" || return 1
+  rm -rf "$t"; git clone --depth 1 https://github.com/TeeFirefly/rk2918_tools.git "$t" && make -C "$t" >/dev/null \
+    && IMG_UNPACK="$t/img_unpack" && AFPTOOL="$t/afptool" && ok "rk2918_tools built" || { err "Build failed"; return 1; }
+}
+
+fw_check() {
+  FW_FILE=$(ask "Path to the firmware file" "${FW_FILE:-$HOME/firmware.img}")
+  FW_FILE="${FW_FILE/#\~/$HOME}"
+  [[ -f "$FW_FILE" ]] || { err "File not found: $FW_FILE"; return 1; }
+  FW_FILE=$(realpath "$FW_FILE")
+  FW_OUT="$WORKDIR/fw-$(basename "${FW_FILE%.*}")"; mkdir -p "$FW_OUT"
+  say "Checking $(basename "$FW_FILE") ($(du -h "$FW_FILE" | cut -f1))"
+  sha256sum "$FW_FILE" | tee "$FW_OUT/firmware.sha256"
+  local magic; magic=$(head -c 4 "$FW_FILE")
+  case "$magic" in
+    RKFW|RKAF)
+      ok "Format: Rockchip package ($magic)"
+      rk_tools || return 1
+      if [[ "$magic" == RKFW ]]; then
+        "$IMG_UNPACK" "$FW_FILE" "$FW_OUT/fw-raw.img" | tee "$FW_OUT/img_unpack.txt"
+        ( cd "$FW_OUT" && "$AFPTOOL" -unpack fw-raw.img out >/dev/null ) && rm -f "$FW_OUT/fw-raw.img"
+      else ( cd "$FW_OUT" && "$AFPTOOL" -unpack "$FW_FILE" out >/dev/null ); fi
+      ;;
+    *)
+      if [[ "$(dd if="$FW_FILE" bs=1 skip=512 count=8 2>/dev/null)" == "EFI PART" ]]; then
+        ok "Format: raw eMMC image (GPT)"; need sgdisk "sudo pacman -S gptfdisk" || return 1
+        sgdisk -p "$FW_FILE" | tee "$FW_OUT/gpt.txt"
+        local loop dev name; loop=$(sudo losetup -Pf --show -r "$FW_FILE") || return 1
+        mkdir -p "$FW_OUT/out/Image"
+        for dev in "${loop}"p*; do name=$(lsblk -no PARTLABEL "$dev"); [[ -n "$name" ]] && sudo dd if="$dev" of="$FW_OUT/out/Image/$name.img" bs=4M status=none; done
+        sudo chown -R "$(id -un)": "$FW_OUT"; sudo losetup -d "$loop"
+      else err "Unknown format (first bytes: $(head -c 8 "$FW_FILE" | od -An -tx1 | tr -d ' \n'))"; return 1; fi
+      ;;
+  esac
+  [[ -d "$FW_OUT/out" ]] || { err "Unpacking failed"; return 1; }
+  ls -lh "$FW_OUT/out/Image" 2>/dev/null | sed 's/^/    /'
+  say "Checking that it matches SMT156"
+  local ids; ids=$(grep -a -o -h 'ZX-SMT[A-Za-z0-9._-]*' "$FW_OUT"/out/Image/*.img 2>/dev/null | sort -u | head -5)
+  echo "Build strings in the firmware: ${ids:-not found (compressed partition?)}"
+  local cur=""
+  for f in "$(latest_backup)/getprop.txt" "$WORKDIR/diag-latest/getprop.txt"; do
+    [[ -f "$f" ]] && cur=$(grep -m1 'ro.build.display.id' "$f") && break
+  done
+  echo "Current panel firmware (from the backup): ${cur:-no data}"
+  local cur_rev fw_rev
+  cur_rev=$(grep -oE 'ZX-SMT156-R[0-9]+V[0-9.]+[A-Z]?' <<<"$cur" | head -1)
+  fw_rev=$(grep -oE 'ZX-SMT156-R[0-9]+V[0-9.]+[A-Z]?' <<<"$ids" | sort -u | head -1)
+  if [[ -n "$cur_rev" && -n "$fw_rev" && "$cur_rev" != "$fw_rev" ]]; then
+    warn "Board revision differs: panel $cur_rev, firmware $fw_rev. Check compatibility with the seller!"
+    yes_no "Continue anyway?" || return 1
+  fi
+  if grep -q 'ZX-SMT156' <<<"$ids"; then ok "Firmware for SMT156${fw_rev:+ ($fw_rev)}"
+  elif grep -q 'ZX-SMT' <<<"$ids"; then err "Firmware for a DIFFERENT model: $ids — do NOT flash!"; return 1
+  else warn "Model not detected — make sure with the seller that the file is for SMT156 of your revision."; fi
+  [[ -f "$FW_OUT/out/parameter.txt" ]] && {
+    grep -oE '\([^)]+\)' "$FW_OUT/out/parameter.txt" | tr -d '()' | cut -d: -f1 > "$FW_OUT/fw-partitions.txt"
+    echo "Firmware partitions: $(tr '\n' ' ' < "$FW_OUT/fw-partitions.txt")"
+    local bk; bk=$(latest_backup)
+    if [[ -f "$bk/by-name.txt" ]]; then
+      awk '/->/ && $(NF-2) !~ /^mmcblk/ {print $(NF-2)}' "$bk/by-name.txt" | sort > "$FW_OUT/cur-partitions.txt"
+      if diff <(sort "$FW_OUT/fw-partitions.txt") "$FW_OUT/cur-partitions.txt" >/dev/null; then ok "Partition table matches the panel"
+      else warn "Partition table DIFFERS — per-partition flashing will not work, rollback will be harder:"
+        diff <(sort "$FW_OUT/fw-partitions.txt") "$FW_OUT/cur-partitions.txt" | sed 's/^/    /'; fi
+    fi
+  }
+  return 0
+}
+
+fw_flash_parts() {
+  [[ -d "$FW_OUT/out/Image" ]] || { fw_check || return; }
+  local img="$FW_OUT/out/Image" list=() n f
+  for f in "$img"/*.img; do
+    n=$(basename "$f" .img)
+    case "$n" in uboot|trust|MiniLoaderAll|parameter|update-script|recover-script) continue ;; esac
+    list+=("$n")
+  done
+  echo "Partitions to write: ${list[*]}"
+  echo "Bootloader (uboot, MiniLoader) and partition table are NOT touched."
+  local with_uboot=no; [[ -f "$img/uboot.img" ]] && yes_no "Also write uboot.img (only if it does not boot without it)?" && with_uboot=yes
+  [[ $with_uboot == yes ]] && list+=("uboot")
+  confirm_word "A full reflash erases apps and Panel Assistant. Is the backup done?" || return
+  to_loader || return
+  for n in "${list[@]}"; do
+    printf '  %-12s ' "$n"
+    if rkdeveloptool wlx "$n" "$img/$n.img" >/dev/null 2>&1; then echo "${G}ok${N}"
+    else echo "${Y}skipped (no such partition on the panel?)${N}"; fi
+  done
+  rkdeveloptool rd >/dev/null 2>&1
+  ok "Done. The first boot takes up to 10 minutes. Stuck on the logo > 10 min → recovery → Wipe data."
+}
+
+fw_flash_full() {
+  [[ -n "$FW_FILE" ]] || { fw_check || return; }
+  local ut; ut=$(command -v upgrade_tool || true)
+  [[ -z "$ut" && -x "$WORKDIR/tools/upgrade_tool" ]] && ut="$WORKDIR/tools/upgrade_tool"
+  [[ -z "$ut" ]] && ut=$(ask "Path to upgrade_tool (Rockchip Linux_Upgrade_Tool / rkbin/tools)")
+  [[ -x "$ut" ]] || { err "upgrade_tool not found"; return 1; }
+  warn "upgrade_tool uf will update the bootloader and partition table. The lf/ef commands are NOT used."
+  confirm_word "Flash the whole $(basename "$FW_FILE")?" || return
+  to_loader || return
+  sudo "$ut" uf "$FW_FILE" && ok "Flashing finished" || err "upgrade_tool returned an error"
+}
+
+install_pa() {
+  say "Installing Panel Assistant"
+  connect_panel || return
+  local model build
+  model=$(ash getprop ro.product.model); build=$(ash getprop ro.build.display.id)
+  echo "Model: $model | Firmware: $build | Android $(ash getprop ro.build.version.release)"
+  [[ "$model" == rk3566_t ]] || warn "Model is not rk3566_t"
+  [[ "$build" == ZX-SMT156* ]] || warn "Firmware string is not ZX-SMT156…"
+  if [[ -z "$(panel_ip)" ]] && yes_no "The panel has no network. Connect Wi-Fi?"; then
+    local ssid pass; ssid=$(ask "SSID"); read -r -s -p "Password: " pass; echo
+    ash cmd wifi set-wifi-enabled enabled; ash cmd wifi connect-network "$ssid" wpa2 "$pass" || warn "Connect Wi-Fi manually"
+    sleep 10
+  fi
+  ash settings put global stay_on_while_plugged_in 7
+  ash settings put system screen_off_timeout 2147483647
+  ash settings put global wifi_sleep_policy 2
+  echo "WebView: $(ash dumpsys webviewupdate | grep -m1 -i 'Current WebView package' | sed -E 's/.*\): *//')"
+  [[ "$LINK" == usb ]] && enable_net_adb
+  local ip; ip=$(panel_ip)
+  HA_URL=$(ask "Home Assistant address" "$HA_URL"); save_conf
+  echo "  1) Install from Home Assistant (recommended)"
+  echo "  2) Project console installer"
+  if [[ "$(ask "Method" 1)" == 2 ]]; then
+    local tmp; tmp=$(mktemp -d)
+    curl -fsSL https://raw.githubusercontent.com/panel-assistant/android/main/scripts/install.sh -o "$tmp/install.sh" \
+      || curl -fsSL https://raw.githubusercontent.com/maxlyth/ha-paneld/main/scripts/install.sh -o "$tmp/install.sh" \
+      || { err "Could not download the installer"; return 1; }
+    yes_no "Review the installer before running it?" && ${PAGER:-less} "$tmp/install.sh"
+    echo "Panel address for the installer: $ip:$ADB_PORT"
+    bash "$tmp/install.sh"
+  else
+    cat <<EOF
+
+  1. Open $HA_URL/config/integrations/dashboard
+  2. «Add integration» → Panel Assistant → «Add a panel on your network»
+  3. Panel address: $ip
+  4. On the panel tap «Allow» (tick «Always allow from this computer»)
+  5. «Open the panel's setup page» → name, sign in as the panel user, dashboard, area
+EOF
+    have xdg-open && xdg-open "$HA_URL/config/integrations/dashboard" >/dev/null 2>&1 &
+    pause
+  fi
+  local pk; pk=$(ash pm list packages | grep -iE "$PA_PATTERN" | cut -d: -f2)
+  [[ -n "$pk" ]] && ok "Installed: $pk  → web UI: http://$ip:8888/" \
+                 || warn "Panel Assistant not found — check Repairs in HA"
+}
+
+menu_flash() {
+  echo "${B}3. Flash a new version and install Panel Assistant${N}"
+  echo "  1) Check and unpack the firmware file (model, partitions)"
+  echo "  2) Flash per partition (rkdeveloptool, bootloader untouched) — recommended"
+  echo "  3) Flash whole image (upgrade_tool uf)"
+  echo "  4) Install Panel Assistant"
+  echo "  5) Full process: check → backup → per-partition flash → PA install"
+  echo "  0) Back"
+  case "$(ask "Choice" 5)" in
+    1) fw_check ;;
+    2) fw_flash_parts ;;
+    3) fw_flash_full ;;
+    4) install_pa ;;
+    5) fw_check || return
+       yes_no "Make a fresh backup before flashing (recommended)?" && menu_backup
+       fw_flash_parts || return
+       say "Waiting for Android to boot…"; sleep 30
+       connect_panel usb && install_pa ;;
+    *) return ;;
+  esac
+}
+
+# =============================================================================
+#  4. DIAGNOSTICS
+# =============================================================================
+abs_value() { # abs_value <getevent -p output> <axis code hex, 4 digits>  → current value
+  grep -E "(^|[^0-9a-f])$2 +: +value" <<<"$1" | head -1 | sed -E 's/.*value (-?[0-9]+).*/\1/'
+}
+num() { [[ "${1:-}" =~ ^[0-9]+$ ]] && echo "$1" || echo 0; }
+
+diagnostics() {
+  connect_panel || return
+  detect_root
+  local d="$WORKDIR/diag-$(stamp)"; mkdir -p "$d"
+  local S="$d/summary.md"
+  say "Diagnostics → $d"
+  ash getprop > "$d/getprop.txt"
+  prop() { grep -m1 "^\[$1\]" "$d/getprop.txt" | sed 's/.*: \[\(.*\)\]/\1/'; }
+  {
+    echo "# SMT156 diagnostics — $(date '+%F %T')"
+    echo
+    echo "| Parameter | Value |"
+    echo "| --- | --- |"
+    echo "| Model | $(prop ro.product.model) |"
+    echo "| Firmware | $(prop ro.build.display.id) |"
+    echo "| Android / SDK | $(prop ro.build.version.release) / $(prop ro.build.version.sdk) |"
+    echo "| Security patch | $(prop ro.build.version.security_patch) |"
+    echo "| Build type | $(prop ro.build.type) (debuggable=$(prop ro.debuggable)) |"
+    echo "| Serial number | $(prop ro.serialno) |"
+    echo "| Root | $ROOT |"
+    echo "| SELinux | $(ash getenforce) |"
+    echo "| Kernel | $(ash uname -r) |"
+    echo "| Screen | $(ash wm size | tail -1 | awk '{print $NF}'), $(ash wm density | tail -1 | awk '{print $NF}') dpi |"
+  } > "$S"
+  echo "• Network"
+  ash ip addr > "$d/ip-addr.txt"; ash ip route > "$d/ip-route.txt"; ash cmd wifi status > "$d/wifi-status.txt"
+  local ip mac_e mac_w ssid
+  ip=$(panel_ip); mac_e=$(ash cat /sys/class/net/eth0/address); mac_w=$(ash cat /sys/class/net/wlan0/address)
+  ssid=$(grep -m1 -oE 'SSID: "[^"]+"' "$d/wifi-status.txt" | cut -d'"' -f2)
+  {
+    echo "| IP | ${ip:-none} |"
+    echo "| Ethernet MAC | ${mac_e:-none} |"
+    echo "| Wi-Fi MAC | ${mac_w:-none} (differs if random MAC is set in the network settings) |"
+    echo "| Wi-Fi network | ${ssid:-not connected} |"
+  } >> "$S"
+  echo "• Storage and partitions"
+  byname > "$d/by-name.txt"; ash df -h > "$d/df.txt"
+  local first disk; first=$(awk '/->/ {print $NF; exit}' "$d/by-name.txt"); disk=$(basename "${first%p[0-9]*}")
+  echo "| eMMC | /dev/block/$disk, $(( $(num "$(ash cat /sys/block/$disk/size)") / 2048 / 1024 )) GiB |" >> "$S"
+  echo "| Partitions | $(awk '/->/ {printf "%s ", $(NF-2)}' "$d/by-name.txt") |" >> "$S"
+  echo "• Apps"
+  ash pm list packages > "$d/packages.txt"; ash pm list packages -3 > "$d/packages-3rd.txt"
+  ash cmd package resolve-activity -c android.intent.category.HOME -a android.intent.action.MAIN > "$d/home-launcher.txt"
+  local pa wpc ava tmx wv launcher
+  pa=$(grep -iE "$PA_PATTERN" "$d/packages.txt" | cut -d: -f2 | tr '\n' ' ')
+  wpc=$(grep -i wallpanelcontrol "$d/packages.txt" | cut -d: -f2); ava=$(grep -iE '\.ava|knoop7' "$d/packages.txt" | cut -d: -f2 | tr '\n' ' ')
+  tmx=$(grep -c 'com.termux' "$d/packages.txt")
+  launcher=$(grep -m1 -oE 'packageName=[^ ]+' "$d/home-launcher.txt" | cut -d= -f2)
+  wv=$(ash dumpsys webviewupdate | grep -m1 -i 'Current WebView package' | sed -E 's/.*\): *//')
+  {
+    echo "| Panel Assistant | ${pa:-not installed} |"
+    echo "| WallPanelControl / Ava / Termux | ${wpc:-no} / ${ava:-no} / $([[ $tmx -gt 0 ]] && echo yes || echo no) |"
+    echo "| Home screen | ${launcher:-?} |"
+    echo "| WebView | ${wv:-?} |"
+    echo "| Third-party apps | $(sed 's/package://' "$d/packages-3rd.txt" | tr '\n' ' ') |"
+  } >> "$S"
+  echo "• Hardware"
+  ash 'ls -l /dev/gpio_control /dev/ledjni /dev/ttyS* /dev/input/ /dev/snd/ 2>&1' > "$d/dev-nodes.txt"
+  ash cat /proc/bus/input/devices > "$d/input-devices.txt"
+  local gpio_perm led_perm ths hum irdev tdev hdev traw hraw tval hval
+  gpio_perm=$(grep -m1 'gpio_control' "$d/dev-nodes.txt" | awk '{print $1}')
+  led_perm=$(grep -m1 'ledjni' "$d/dev-nodes.txt" | awk '{print $1}')
+  inputdev() { awk -v n="$1" '/^N: Name=/ {name=tolower($0)} /^H: Handlers=/ { if (index(name, n) && match($0, /event[0-9]+/)) {print "/dev/input/" substr($0, RSTART, RLENGTH); exit} }' "$d/input-devices.txt"; }
+  tdev=$(inputdev sun-ths); hdev=$(inputdev sun-hum); irdev=$(inputdev pwm)
+  if [[ -n "$tdev" ]]; then traw=$(ash getevent -p "$tdev"); tval=$(abs_value "$traw" 0006); fi
+  if [[ -n "$hdev" ]]; then hraw=$(ash getevent -p "$hdev"); hval=$(abs_value "$hraw" 001d); fi
+  printf '%s\n---\n%s\n' "${traw:-}" "${hraw:-}" > "$d/climate-getevent.txt"
+  scale() { [[ -z "$1" ]] && { echo "—"; return; }; (( $1 > 200 )) && awk -v v="$1" 'BEGIN{printf "%.1f (raw %d, hundredths)", v/100, v}' || echo "$1 (whole units)"; }
+  {
+    echo "| /dev/gpio_control (relays, IO) | ${gpio_perm:-none} |"
+    echo "| /dev/ledjni (RGB light) | ${led_perm:-none} |"
+    echo "| Temperature sun-ths | ${tdev:-none} → $(scale "${tval:-}") °C |"
+    echo "| Humidity sun-hum | ${hdev:-none} → $(scale "${hval:-}") % |"
+    echo "| IR receiver fdd70030.pwm | ${irdev:-none} |"
+    echo "| Serial ports | $(grep -oE '/dev/ttyS[0-9]+' "$d/dev-nodes.txt" | tr '\n' ' ') (RS485: ttyS5, ttyS9 per the documentation) |"
+    echo "| ttyS5 / ttyS9 permissions | $(grep -E 'ttyS5$' "$d/dev-nodes.txt" | awk '{print $1}') / $(grep -E 'ttyS9$' "$d/dev-nodes.txt" | awk '{print $1}') |"
+  } >> "$S"
+  echo "• Zigbee / Thread / Matter"
+  ash 'ps -A -o PID,NAME,ARGS 2>/dev/null || ps -A' > "$d/ps.txt"
+  grep -iE 'efr32|lmiot|z3|zigbee|mqtt|mosquit|ember|ezsp|ncp|otbr|ot-daemon|ot-ctl|openthread|matter|chip-tool' "$d/ps.txt" | grep -v gatekeeper > "$d/radio-procs.txt"
+  if [[ "$ROOT" != none && -s "$d/radio-procs.txt" ]]; then
+    local pid
+    for pid in $(awk '{print $1}' "$d/radio-procs.txt"); do
+      { echo "== PID $pid: $(rsh "tr '\\0' ' ' < /proc/$pid/cmdline")"; rsh "ls -l /proc/$pid/fd 2>/dev/null | grep -E 'tty|socket'"; } >> "$d/radio-procs-detail.txt"
+    done
+  fi
+  # open TCP ports
+  { ash 'cat /proc/net/tcp /proc/net/tcp6'; [[ "$ROOT" != none ]] && rsh 'cat /proc/net/tcp /proc/net/tcp6'; } \
+    | awk '$4=="0A" {split($2,x,":"); print x[2]}' | sort -u \
+    | while read -r h; do printf '%d ' "0x$h"; done > "$d/listen-ports.txt"
+  local ports eui=""; ports=$(cat "$d/listen-ports.txt")
+  if [[ " $ports " == *" 1883 "* ]] && have mosquitto_sub && [[ -n "$ip" ]]; then
+    echo "  Listening to the panel MQTT for 15 s (gw/#)…"
+    timeout 15 mosquitto_sub -h "$ip" -p 1883 -t 'gw/#' -v > "$d/zigbee-mqtt.txt" 2>&1
+    eui=$(grep -m1 -oE '^gw/[0-9A-Fa-f]{16}' "$d/zigbee-mqtt.txt" | cut -d/ -f2)
+  fi
+  local otbr; otbr=$(curl -s -m 3 "http://$ip:8081/node/state" 2>/dev/null)
+  {
+    echo "| Radio processes | $(awk '{print $2}' "$d/radio-procs.txt" | sort -u | tr '\n' ' ') |"
+    echo "| Zigbee module (EFR32) | $(grep -m1 -E 'lmiot|efr32|Z3Gateway' "$d/radio-procs.txt" | awk '{$1=$2=""; sub(/^ +/,""); print}') |"
+    echo "| Open TCP ports | $ports |"
+    echo "| MQTT 1883 on the panel | $([[ " $ports " == *" 1883 "* ]] && echo open || echo closed) |"
+    echo "| Zigbee gateway EUI64 (gw/…) | ${eui:-not found (needs mosquitto_sub and an active gateway)} |"
+    echo "| OpenThread REST :8081 | ${otbr:-no response} |"
+  } >> "$S"
+  # conclusions
+  {
+    echo
+    echo "## Conclusions"
+    [[ -n "$gpio_perm" ]] && echo "- Relays/IO: /dev/gpio_control present ($gpio_perm). Map: IO-1=GPIO0, IO-2=GPIO1, relays=GPIO2 and GPIO3."
+    [[ "$ROOT" != none ]] && echo "- Root available ($ROOT): full network backup and RS485/Zigbee bridges are possible." \
+                          || echo "- No root: full backup only in Loader mode over USB."
+    [[ -n "$tval" ]] && echo "- Climate sensor responds. Scale: $( (( ${tval:-0} > 200 )) && echo 'hundredths (÷100)' || echo 'whole units')."
+    [[ -n "$irdev" ]] && echo "- IR receiver present ($irdev): remote buttons arrive as Android keys (DPAD 19–22, OK 66)."
+    grep -qE 'lmiot|efr32|Z3Gateway' "$d/radio-procs.txt" && echo "- Zigbee: EFR32 module on $(grep -m1 -oE '/dev/tty[A-Za-z0-9]+' "$d/radio-procs.txt") ($(grep -m1 -oE -- '-b +[0-9]+' "$d/radio-procs.txt" | awk '{print $2}') baud), service «zigbee». Details: menu 4 → 4."
+    [[ -n "$eui" ]] && echo "- The built-in Silicon Labs Zigbee gateway answers over MQTT: topics gw/$eui/…"
+    [[ -z "$pa" ]] && echo "- Panel Assistant is not installed: menu 3 → 4."
+  } >> "$S"
+  tar -C "$WORKDIR" -czf "$d.tar.gz" "$(basename "$d")"
+  ln -sfn "$d" "$WORKDIR/diag-latest"
+  echo; cat "$S"; echo
+  ok "Report: $S"; ok "Support archive: $d.tar.gz (no firmware files)"
+}
+
+zigbee_info() { # zigbee_info [dir] — details about the built-in Zigbee gateway (EFR32, zigbee service)
+  connect_panel || return
+  detect_root
+  local d="${1:-$WORKDIR/zigbee-$(stamp)}"; mkdir -p "$d"
+  local Z="$d/zigbee.md" cmd pid tty baud exe svc rcs f conn
+  say "Zigbee gateway → $d"
+  cmd=$(ash 'ps -A -o PID,ARGS' | grep -E 'lmiot|efr32|Z3Gateway' | grep -v grep | head -1)
+  pid=$(awk '{print $1}' <<<"$cmd"); cmd=$(sed -E 's/^ *[0-9]+ +//' <<<"$cmd")
+  tty=$(grep -oE '/dev/tty[A-Za-z0-9]+' <<<"$cmd" | head -1)
+  baud=$(grep -oE -- '-b +[0-9]+' <<<"$cmd" | awk '{print $2}')
+  svc=$(ash getprop init.svc.zigbee)
+  ash cat /system/bin/zigbee.sh > "$d/zigbee.sh.txt" 2>/dev/null
+  rcs=$(ash 'grep -rlE "zigbee|lmiot" /system/etc/init /vendor/etc/init /odm/etc/init /system_ext/etc/init 2>/dev/null')
+  : > "$d/init-rc.txt"; for f in $rcs; do { echo "### $f"; ash cat "$f"; } >> "$d/init-rc.txt"; done
+  exe=$(awk '{print $1}' <<<"$cmd"); [[ "$exe" == /* ]] || exe=$(ash "command -v $exe")
+  if [[ -n "$exe" ]] && a pull "$exe" "$d/gateway.bin" >/dev/null 2>&1; then
+    strings -n 4 "$d/gateway.bin" | grep -iE 'mqtt|tcp://|ssl://|1883|localhost|127\.0\.0\.1|gw/|emberznet|ezsp|version|lmiot|http|/dev/tty|\.json|/data/' \
+      | sort -u > "$d/gateway-strings.txt"
+  fi
+  [[ "$ROOT" != none && -n "$pid" ]] && rsh "ls -l /proc/$pid/fd 2>/dev/null" > "$d/gateway-fds.txt"
+  [[ "$ROOT" != none ]] && rsh "find /system /vendor /odm /data -maxdepth 4 \( -iname '*lmiot*' -o -iname '*zigbee*' -o -iname '*efr32*' \) 2>/dev/null | head -80" > "$d/files.txt"
+  # gateway TCP connections to MQTT port 1883 (0x075B), any state
+  conn=$({ ash 'cat /proc/net/tcp /proc/net/tcp6'; [[ "$ROOT" != none ]] && rsh 'cat /proc/net/tcp /proc/net/tcp6'; } \
+         | awk '$3 ~ /:075B$/ || $2 ~ /:075B$/ {print $2, $3, $4}' | sort -u)
+  {
+    echo "# SMT156 Zigbee gateway — $(date '+%F %T')"
+    echo
+    echo "| Parameter | Value |"
+    echo "| --- | --- |"
+    echo "| init service «zigbee» | ${svc:-none} |"
+    echo "| Process | ${cmd:-not found} (PID ${pid:-—}) |"
+    echo "| Module UART | ${tty:-?}, ${baud:-?} baud |"
+    echo "| UART permissions | $(ash ls -l "${tty:-/dev/null}" | awk '{print $1, $3":"$4}') |"
+    echo "| Connections to :1883 | ${conn:-none (no broker on the panel or the gateway is not connecting)} |"
+    echo
+    echo "## zigbee.sh"; echo '```sh'; cat "$d/zigbee.sh.txt"; echo '```'
+    echo "## init .rc"; echo '```'; cat "$d/init-rc.txt"; echo '```'
+    echo "## Strings from the gateway binary (MQTT, versions, paths)"; echo '```'; head -120 "$d/gateway-strings.txt" 2>/dev/null; echo '```'
+    [[ -s "$d/gateway-fds.txt" ]] && { echo "## Gateway open files"; echo '```'; cat "$d/gateway-fds.txt"; echo '```'; }
+    [[ -s "$d/files.txt" ]] && { echo "## Files"; echo '```'; cat "$d/files.txt"; echo '```'; }
+  } > "$Z"
+  ok "UART: ${tty:-?} @ ${baud:-?}, zigbee service: ${svc:-?}"
+  if yes_no "Listen on 127.0.0.1:1883 on the panel for 25 s to catch the gateway's MQTT connection (changes nothing)?"; then
+    ash 'rm -f /data/local/tmp/mqtt-connect.bin; timeout 25 toybox nc -s 127.0.0.1 -p 1883 -l > /data/local/tmp/mqtt-connect.bin 2>/dev/null; ls -l /data/local/tmp/mqtt-connect.bin'
+    a pull /data/local/tmp/mqtt-connect.bin "$d/mqtt-connect.bin" >/dev/null 2>&1
+    if [[ -s "$d/mqtt-connect.bin" ]]; then
+      { echo "## MQTT CONNECT packet from the gateway"; echo '```'; od -A x -t x1z -v "$d/mqtt-connect.bin" | head -20; echo '```'; } >> "$Z"
+      ok "The gateway connects to an MQTT broker at 127.0.0.1:1883 (packet saved)"
+    else warn "No connections to 127.0.0.1:1883 within 25 s"; fi
+  fi
+  echo; cat "$Z" | head -40; echo "…"
+  ok "Report: $Z"
+}
+
+install_vendor_test_app() {
+  connect_panel || return
+  local apk; apk=$(ask "Path to smt-demo.apk (from the vendor archive: smt-demo/app/release/smt-demo.apk)")
+  apk="${apk/#\~/$HOME}"; [[ -f "$apk" ]] || { err "File not found"; return 1; }
+  a install -r "$apk" && ok "Installed the «smt-test» app. On the panel: External interface — relays, IO, IR, RS-485; LED; Temperature and humidity."
+  echo "To remove it after testing: adb uninstall com.elc.smt_test"
+}
+
+menu_diag() {
+  echo "${B}4. SMT156 diagnostics${N}"
+  echo "  1) Full diagnostics (summary.md report + archive)"
+  echo "  2) Install the vendor test app smt-demo.apk (test relays/IO/IR/RS485/LED)"
+  echo "  3) Show input events live (IR remote, sensors) — Ctrl+C to exit"
+  echo "  4) Zigbee: details about the built-in gateway (UART, service, MQTT)"
+  echo "  0) Back"
+  case "$(ask "Choice" 1)" in
+    1) diagnostics ;;
+    2) install_vendor_test_app ;;
+    3) connect_panel && adb -s "$SERIAL" shell getevent -lt ;;
+    4) zigbee_info ;;
+    *) return ;;
+  esac
+}
+
+# =============================================================================
+#  6. ZIGBEE → HOME ASSISTANT
+#  Built-in EFR32 module (/dev/ttyS6, 115200, ASH with XON/XOFF). The init service «zigbee»
+#  starts /system/bin/zigbee.sh → /data/vensi/lmiot-efr32 (a copy of /system/xbin/lmiot-efr32).
+#  ZHA mode: the copy in /data/vensi is replaced by a TTY↔TCP 6638 bridge script (toybox nc),
+#  /system is not changed. Rollback — put the original back and restart the service.
+# =============================================================================
+ZB_DIR=/data/vensi
+ZB_BIN=$ZB_DIR/lmiot-efr32
+ZB_TTY=/dev/ttyS6
+ZB_PORT=6638
+ZB_MARK="SMT156-ZIGBEE-BRIDGE"
+
+zb_need_root() {
+  connect_panel || return 1
+  detect_root
+  [[ "$ROOT" != none ]] || { err "Root (su) is required. This firmware has it — check the connection."; return 1; }
+}
+
+zb_mode() { # bridge | vendor | none
+  local head; head=$(rsh "head -c 300 $ZB_BIN 2>/dev/null" | tr -d '\0')
+  if grep -q "$ZB_MARK" <<<"$head"; then echo bridge
+  elif [[ -n "$head" ]]; then echo vendor
+  else echo none; fi
+}
+
+zb_listening() { # port 6638 (0x19EE) in LISTEN?
+  { ash 'cat /proc/net/tcp /proc/net/tcp6'; rsh 'cat /proc/net/tcp /proc/net/tcp6'; } 2>/dev/null \
+    | awk '$4=="0A" && $2 ~ /:19EE$/ {f=1} END {exit !f}'
+}
+
+zb_status() {
+  zb_need_root || return
+  say "Zigbee status"
+  local ip; ip=$(panel_ip)
+  echo "zigbee service:    $(ash getprop init.svc.zigbee)"
+  echo "Mode:              $(case $(zb_mode) in bridge) echo 'bridge for ZHA (vendor gateway disabled)';; vendor) echo 'vendor gateway (lmiot-efr32)';; *) echo 'no gateway file';; esac)"
+  echo "Processes:         $(ash 'ps -A -o PID,ARGS' | grep -E 'lmiot|nc -L|zigbee' | grep -v grep | sed 's/^ *//' | tr '\n' ';')"
+  if zb_listening; then ok "Port $ZB_PORT is listening on the panel"
+    if timeout 3 bash -c "</dev/tcp/$ip/$ZB_PORT" 2>/dev/null; then ok "Port $ip:$ZB_PORT is reachable from this PC"
+    else warn "Port $ip:$ZB_PORT cannot be opened from the PC (network/firewall?)"; fi
+  else echo "Port $ZB_PORT: not listening"; fi
+  [[ -n "$(rsh "ls $ZB_BIN.orig 2>/dev/null")" ]] && echo "Gateway backup copy: $ZB_BIN.orig"
+  echo "Bridge speed:      $(rsh "cat $ZB_DIR/bridge.conf 2>/dev/null" | sed -n 's/^BAUD=//p' | grep . || echo 115200)"
+  echo "Clients on port:   $(zb_clients)"
+}
+
+zb_enable_bridge() {
+  zb_need_root || return
+  say "Zigbee bridge for ZHA: EFR32 $ZB_TTY ↔ TCP $ZB_PORT"
+  if ! ash 'toybox nc --help 2>&1' | grep -q -- '-L'; then
+    err "toybox on the panel has no nc with -L — the bridge cannot be started this way."; return 1; fi
+  cat <<EOF
+What will happen:
+  • the vendor gateway lmiot-efr32 will be stopped and will not start again;
+    its copy is kept as $ZB_BIN.orig, the original in /system/xbin is not touched;
+  • on every boot the zigbee service will start the bridge $ZB_TTY ↔ TCP port $ZB_PORT;
+  • devices paired with the vendor app will most likely need to be paired again in ZHA;
+  • port $ZB_PORT is open on the LAN without a password — keep the panel on a trusted network/VLAN.
+Rollback: menu 6 → 3.
+EOF
+  yes_no "Continue?" || return
+  local bridge conn b1 b2
+  bridge=$(cat <<EOF
+#!/system/bin/sh
+# $ZB_MARK — installed by smt156.sh $(date +%F)
+# Zigbee bridge EFR32 ($ZB_TTY, 115200, ASH/XON-XOFF) ↔ TCP $ZB_PORT for ZHA (socket://IP:$ZB_PORT).
+# Started by the init service «zigbee» instead of lmiot-efr32. Rollback: restore $ZB_BIN.orig.
+rm -f $ZB_DIR/bridge-conn.pid
+while :; do
+  BAUD=115200; [ -f $ZB_DIR/bridge.conf ] && . $ZB_DIR/bridge.conf   # speed is changed by smt156.sh (menu 6 → 8)
+  stty -F $ZB_TTY \$BAUD raw -echo -ixon -ixoff -crtscts 2>/dev/null
+  echo "\$(date) bridge start baud=\$BAUD" >> $ZB_DIR/bridge.log
+  toybox nc -L -p $ZB_PORT $ZB_DIR/zigbee-bridge-conn.sh >> $ZB_DIR/bridge.log 2>&1
+  sleep 3
+done
+EOF
+)
+  conn=$(cat <<EOF
+#!/system/bin/sh
+# $ZB_MARK: handler for one TCP connection (stdin/stdout = socket)
+PF=$ZB_DIR/bridge-conn.pid
+if [ -f \$PF ]; then                          # close a stale previous connection,
+  P=\$(cat \$PF)                                # only if it is our cat $ZB_TTY
+  grep -q $(basename $ZB_TTY) /proc/\$P/cmdline 2>/dev/null && kill \$P 2>/dev/null
+fi
+cat $ZB_TTY &
+R=\$!
+echo \$R > \$PF
+cat > $ZB_TTY
+kill \$R 2>/dev/null
+EOF
+)
+  b1=$(printf '%s\n' "$bridge" | base64 -w0); b2=$(printf '%s\n' "$conn" | base64 -w0)
+  rsh "
+    mkdir -p $ZB_DIR
+    [ -f $ZB_BIN.orig ] || { head -c 300 $ZB_BIN 2>/dev/null | grep -q $ZB_MARK || cp -p $ZB_BIN $ZB_BIN.orig 2>/dev/null; }
+    setprop ctl.stop zigbee; sleep 1; pkill -f lmiot-efr32; sleep 1
+    echo $b1 | base64 -d > $ZB_BIN.new && chmod 0755 $ZB_BIN.new && mv -f $ZB_BIN.new $ZB_BIN
+    echo $b2 | base64 -d > $ZB_DIR/zigbee-bridge-conn.sh && chmod 0755 $ZB_DIR/zigbee-bridge-conn.sh
+    setprop ctl.start zigbee
+  " >/dev/null
+  sleep 4
+  if zb_listening; then ok "Bridge is running: port $ZB_PORT"
+  else err "Port $ZB_PORT is not listening. Log: adb shell su 0 cat $ZB_DIR/bridge.log"; return 1; fi
+  local ip; ip=$(panel_ip)
+  cat <<EOF
+
+${B}Connecting in Home Assistant (ZHA):${N}
+  Settings → Devices & services → Add integration → Zigbee Home Automation
+  → «Enter manually»
+     Radio type:           EZSP (Silicon Labs)
+     Serial port path:     socket://$ip:$ZB_PORT
+     Port speed:           115200
+     Flow control:         software
+  If ZHA finds a network on the module, you can keep it or form a new one.
+  Devices from the vendor app will most likely need to be paired again.
+  Tip: reserve IP $ip for the panel in your router and use Ethernet.
+EOF
+}
+
+zb_restore_vendor() {
+  zb_need_root || return
+  local mode; mode=$(zb_mode)
+  [[ "$mode" == vendor ]] && { ok "The vendor gateway is already in place"; return 0; }
+  confirm_word "Restore the stock Zigbee gateway lmiot-efr32 (ZHA will lose the module)?" || return
+  rsh "
+    setprop ctl.stop zigbee; sleep 1; pkill -f 'nc -L -p $ZB_PORT'; pkill -f zigbee-bridge-conn; pkill -f 'cat $ZB_TTY'
+    if [ -f $ZB_BIN.orig ]; then mv -f $ZB_BIN.orig $ZB_BIN; else rm -f $ZB_BIN; fi
+    rm -f $ZB_DIR/zigbee-bridge-conn.sh $ZB_DIR/bridge-conn.pid $ZB_DIR/bridge.conf
+    setprop ctl.start zigbee
+  " >/dev/null
+  sleep 5
+  if ash 'ps -A -o ARGS' | grep -q '[l]miot-efr32'; then ok "The vendor gateway is running again"
+  else warn "lmiot-efr32 is not visible yet — wait 10 s or reboot the panel."; fi
+  echo "Remove the ZHA integration in Home Assistant if you no longer need it."
+}
+
+zb_mqtt_help() { # MQTT mode: keep the vendor gateway
+  local eui="" f
+  f=$(ls -1t "$WORKDIR"/zigbee-*/mqtt-connect.bin "$WORKDIR"/diag-latest/zigbee/mqtt-connect.bin 2>/dev/null | head -1)
+  [[ -n "$f" ]] && eui=$(strings -n 6 "$f" | grep -m1 -oE 'gw[0-9A-F]{16}' | cut -c3-)
+  eui=${eui:-"<EUI64>"}
+  cat <<EOF
+${B}MQTT mode (the vendor gateway stays):${N}
+The lmiot-efr32 gateway is an MQTT client: tcp://localhost:1883, login lmiot / password lmiot-os3124,
+client-id gw$eui, topics gw/$eui/… (commands, devices, devicejoined, deviceleft,
+devicestatechange, zclresponse, heartbeat). There is no broker on the panel — you need to run one:
+
+  1) On the panel: Termux (F-Droid) → pkg install mosquitto
+  2) ~/mosquitto.conf:
+       listener 1883 127.0.0.1
+       allow_anonymous true
+       connection ha
+       address <IP Home Assistant>:1883
+       remote_username <HA MQTT user>
+       remote_password <password>
+       topic gw/# both 0
+  3) mosquitto -c ~/mosquitto.conf  (autostart — Termux:Boot)
+  4) In HA: Developer tools → MQTT → subscribe to gw/#; commands — mqtt.publish to
+     gw/$eui/commands, for example {"commands":[{"command":"plugin network-creator-security open-network"}]}
+
+This is low-level control without ready-made entities. For normal Zigbee use in HA
+the ZHA mode is recommended (item 2).
+EOF
+}
+
+# ---------------------------------------------------------- EFR32 module firmware
+ZB_FW_DIR="$WORKDIR/zigbee-fw"
+
+zb_set_baud() { # zb_set_baud <speed> — bridge UART speed (restarts the bridge)
+  local baud="$1"
+  rsh "echo BAUD=$baud > $ZB_DIR/bridge.conf; pkill -f 'nc -L -p $ZB_PORT'; [ -f $ZB_DIR/bridge-conn.pid ] && kill \$(cat $ZB_DIR/bridge-conn.pid) 2>/dev/null; true" >/dev/null
+  local i; for i in 1 2 3 4 5 6 7 8; do sleep 1; zb_listening && { ok "Bridge: $ZB_TTY at $baud baud"; return 0; }; done
+  err "The bridge did not come up after the speed change"; return 1
+}
+
+zb_clients() { # number of established TCP connections to port 6638 (e.g. ZHA)
+  { ash 'cat /proc/net/tcp /proc/net/tcp6'; rsh 'cat /proc/net/tcp /proc/net/tcp6'; } 2>/dev/null \
+    | awk '$4=="01" && $2 ~ /:19EE$/ {print $3}' | sort -u | wc -l
+}
+
+usf_ensure() { # universal-silabs-flasher in an isolated pipx environment
+  [[ ":$PATH:" == *":$HOME/.local/bin:"* ]] || PATH="$HOME/.local/bin:$PATH"   # pipx puts commands here
+  have universal-silabs-flasher && return 0
+  warn "universal-silabs-flasher is not installed."
+  echo "  It will be installed with pipx — into a separate Python virtual environment"
+  echo "  (~/.local/share/pipx/venvs/universal-silabs-flasher), without sudo and without touching the system Python."
+  if ! have pipx; then
+    yes_no "pipx not found. Install it (sudo pacman -S python-pipx)?" || return 1
+    sudo pacman -S --needed python-pipx || return 1
+  fi
+  yes_no "Install universal-silabs-flasher with pipx?" || return 1
+  pipx install universal-silabs-flasher || { err "Installation failed"; return 1; }
+  hash -r
+  have universal-silabs-flasher && ok "Installed: $(command -v universal-silabs-flasher)" \
+    || { err "Command not found after installation — run «pipx ensurepath» and restart the terminal."; return 1; }
+}
+
+usf_has() { # usf_has <subcommand|-> <option> — does the installed version support the option
+  local sub="$1"; [[ "$sub" == - ]] && sub=""
+  universal-silabs-flasher $sub --help 2>&1 | grep -q -- "$2"
+}
+usf_global() { # global options for the installed version
+  usf_has - --bootloader-baudrate && printf '%s\n' --bootloader-baudrate 115200
+  return 0
+}
+
+zb_flash_ready() { # common checks before probe/flash
+  zb_need_root || return 1
+  [[ "$(zb_mode)" == bridge ]] || { err "Enable the bridge first (menu 6 → 2): flashing goes through it."; return 1; }
+  usf_ensure || return 1
+  if (( $(zb_clients) > 0 )); then
+    warn "A client is already connected to port $ZB_PORT (most likely ZHA)."
+    echo "  Disable ZHA: Settings → Devices & services → Zigbee Home Automation → ⋮ → Disable."
+    echo "  Otherwise ZHA will reconnect in the middle of flashing and break it."
+    yes_no "ZHA is disabled, continue?" || return 1
+  fi
+  mkdir -p "$ZB_FW_DIR"
+}
+
+zb_probe() {
+  zb_flash_ready || return
+  local ip out; ip=$(panel_ip); out="$ZB_FW_DIR/probe-$(stamp).txt"
+  zb_set_baud 115200 || return
+  say "Detecting the module and firmware (universal-silabs-flasher probe)"
+  mapfile -t g < <(usf_global)
+  universal-silabs-flasher --device "socket://$ip:$ZB_PORT" "${g[@]}" probe 2>&1 | tee "$out"
+  say "Looking for stock module firmware images on the panel (.gbl/.ebl)"
+  local files f
+  files=$(rsh "find /system /vendor /odm /product /system_ext /data -maxdepth 6 -type f \( -iname '*.gbl' -o -iname '*.ebl' -o -iname '*efr32*.s37' -o -iname '*ncp*.hex' \) 2>/dev/null | head -40")
+  if [[ -n "$files" ]]; then
+    mkdir -p "$ZB_FW_DIR/vendor"
+    for f in $files; do
+      rexec_out "cat '$f'" > "$ZB_FW_DIR/vendor/$(basename "$f")" && ok "Saved stock image: $f"
+    done
+  else
+    warn "No stock module firmware image found on the panel."
+    echo "    Firmware cannot be read from the chip through the bootloader — without the stock .gbl"
+    echo "    the original firmware can only come from the vendor (ELC/lmiot) or an SWD programmer."
+  fi
+  echo
+  echo "Detected:"; grep -iE 'detected|application|version|bootloader|ezsp|spinel|cpc' "$out" | sed 's/^/    /' | tail -8
+  echo
+  echo "The exact chip and module are best identified by the marking: remove the back cover and"
+  echo "photograph the radio module (EFR32MG21/MG24/MG13…, module maker)."
+  ok "Report: $out"
+}
+
+zb_fw_meta() { # zb_fw_meta <file> → «type speed»
+  local f="$1" meta type baud
+  meta=$(universal-silabs-flasher dump-gbl-metadata --firmware "$f" 2>/dev/null)
+  type=$(grep -oE 'ncp-uart-(hw|sw)|rcp-uart-802154|ot-rcp|zigbee-router|router|ncp-spi|rcp-spi' <<<"$meta $(basename "$f")" | head -1)
+  baud=$(grep -oE "baudrate['\"]?[=:] *[0-9]+" <<<"$meta" | grep -oE '[0-9]+$' | head -1)
+  [[ -z "$baud" ]] && baud=$(grep -oE '(57600|115200|230400|460800|921600)' <<<"$(basename "$f")" | head -1)
+  echo "${type:-unknown} ${baud:-115200}"
+  printf '%s\n' "$meta" > "$f.meta.txt"
+}
+
+zb_flash_file() { # zb_flash_file [.gbl file]
+  zb_flash_ready || return
+  local f="${1:-}"; [[ -z "$f" ]] && f=$(ask "Path to the .gbl firmware file")
+  f="${f/#\~/$HOME}"; [[ -f "$f" ]] || { err "File not found: $f"; return 1; }
+  [[ "$f" == *.gbl ]] || { err "A .gbl file is required (Gecko bootloader image)"; return 1; }
+  local meta type baud flow extra=()
+  meta=$(zb_fw_meta "$f"); type=${meta% *}; baud=${meta#* }
+  say "Firmware: $(basename "$f")"
+  echo "Type: $type, application UART speed: $baud"
+  sed 's/^/    /' "$f.meta.txt" | head -12
+
+  # --- checks and warnings
+  local risky=0
+  case "$type" in
+    ncp-uart-sw) flow=software; ok "Zigbee NCP with software flow control — same as the stock firmware" ;;
+    ncp-uart-hw) flow=hardware; risky=1
+      warn "Zigbee NCP with HARDWARE flow control (RTS/CTS). The stock module firmware uses XON/XOFF:"
+      warn "RTS/CTS lines between the module and the CPU are probably not wired. Then the module goes silent"
+      warn "and can only be recovered with an SWD programmer." ;;
+    ot-rcp|rcp-uart-802154) flow=hardware; risky=1
+      warn "Thread/Multi-PAN RCP firmware: ZHA will not work with it."
+      warn "HA needs OpenThread Border Router with network_device = IP:$ZB_PORT — RCP over TCP"
+      warn "is an officially unsupported, unstable setup (network latency breaks the Spinel protocol)."
+      warn "RCP builds usually require RTS/CTS — the same risks as above." ;;
+    *) risky=1; warn "Firmware type not detected — make sure the image is for this exact module." ;;
+  esac
+  local cross=0; [[ "$type" == ot-rcp || "$type" == rcp-uart-802154 ]] && cross=1
+  if grep -qiE 'zbdongle|sonoff|skyconnect|yellow|slzb|zb-gw|ihost|mgm24|smlight|tubes' <<<"$(basename "$f")"; then
+    risky=1; cross=1
+    warn "The file is built for a DIFFERENT device ($(grep -oiE 'zbdongle[a-z]*|sonoff[a-z0-9]*|skyconnect|yellow|slzb-[0-9a-z]+|zb-gw[0-9]+|ihost|mgm24[a-z0-9]*|smlight|tubes' <<<"$(basename "$f")" | head -1))."
+    warn "A matching chip (EFR32MG21/MG24…) is not enough: UART wiring (TX/RX, RTS/CTS), crystal and"
+    warn "amplifier matter. On a mismatch the module stops responding — recovery only via SWD."
+  fi
+  if (( cross )); then
+    if usf_has flash --allow-cross-flashing; then extra+=(--allow-cross-flashing)
+    else warn "Your universal-silabs-flasher version does not know --allow-cross-flashing — a firmware type change may be rejected."; fi
+  fi
+  if ! ls "$ZB_FW_DIR"/vendor/*.gbl >/dev/null 2>&1; then
+    warn "No stock module image (menu 6 → 5 looks for it): there will be nothing to restore the original firmware from."
+    [[ -n "$(zb_latest_profile)" ]] || warn "Module profile not taken — run menu 6 → 5 first."
+  fi
+  echo "If writing is interrupted (network drop), the Gecko bootloader stays — flashing can be repeated."
+  echo "The danger is not an interrupted write but a WRONG firmware written completely."
+  (( risky )) && { yes_no "I understand the risk and know the firmware fits the panel's module. Continue?" || return; }
+  if usf_has flash --allow-downgrades; then
+    yes_no "Allow downgrades (if the firmware is older than the current one)?" && extra+=(--allow-downgrades)
+  fi
+  confirm_word "Write $(basename "$f") to the panel's Zigbee module?" || return
+
+  local ip log; ip=$(panel_ip); log="$ZB_FW_DIR/flash-$(stamp).log"
+  zb_set_baud 115200 || return
+  say "Flashing via socket://$ip:$ZB_PORT (do not power off the panel or the network)"
+  local g; mapfile -t g < <(usf_global)
+  universal-silabs-flasher --device "socket://$ip:$ZB_PORT" "${g[@]}" \
+    flash --firmware "$f" "${extra[@]}" 2>&1 | tee "$log"
+  local rc=${PIPESTATUS[0]}
+  zb_set_baud "$baud"
+  if (( rc == 0 )); then ok "Firmware written. Bridge switched to $baud baud."
+  else
+    err "universal-silabs-flasher failed (log: $log)."
+    echo "  If the module stayed in the bootloader — repeat the flashing (menu 6 → 6)."
+    return 1
+  fi
+  case "$type" in
+    ncp-uart-*) cat <<EOF
+
+ZHA: Zigbee Home Automation → reconfigure / «Reconfigure radio»:
+  EZSP, socket://$ip:$ZB_PORT, speed $baud, flow control: $flow
+Then re-enable the ZHA integration.
+EOF
+    ;;
+    ot-rcp|rcp-uart-802154) cat <<EOF
+
+Thread: in HAOS, the OpenThread Border Router app → Configuration:
+  network_device: $ip:$ZB_PORT, device: /dev/ttyS3 (placeholder), baudrate: $baud, flow_control per firmware.
+Experimental mode; if it is unstable, use a separate Thread module on the HAOS host.
+EOF
+    ;;
+  esac
+}
+
+zb_fw_catalog() { # download firmware from darkxst/silabs-firmware-builder releases
+  need curl "sudo pacman -S curl" || return
+  need python3 "sudo pacman -S python" || return
+  local repo="darkxst/silabs-firmware-builder" kw list n sel url name
+  kw=$(ask "Device (part of the file name: zbdonglee — Sonoff ZBDongle-E MG21, mg24, skyconnect…)" "zbdonglee")
+  say "Latest release of $repo"
+  list=$(curl -fsSL "https://api.github.com/repos/$repo/releases/latest" | python3 -c '
+import json,sys
+d=json.load(sys.stdin); kw=sys.argv[1].lower()
+print("#", d.get("tag_name",""))
+for a in d.get("assets",[]):
+    n=a["name"]
+    if n.endswith(".gbl") and kw in n.lower(): print(n, a["browser_download_url"])' "$kw") \
+    || { err "Could not get the release list (no network or GitHub API limit)"; return 1; }
+  echo "Release: $(head -1 <<<"$list" | cut -c3-)"
+  mapfile -t rows < <(tail -n +2 <<<"$list")
+  ((${#rows[@]})) || { err "No files with «$kw». List: https://github.com/$repo/releases"; return 1; }
+  n=1; for r in "${rows[@]}"; do printf '  %2d) %s\n' "$n" "${r%% *}"; ((n++)); done
+  echo "  ncp-uart-hw/sw — Zigbee (ZHA); ot-rcp — Thread; rcp-uart-802154 — Multi-PAN (not recommended)"
+  sel=$(ask "File number")
+  [[ "$sel" =~ ^[0-9]+$ ]] && (( sel>=1 && sel<=${#rows[@]} )) || { err "Invalid choice"; return 1; }
+  name=${rows[sel-1]%% *}; url=${rows[sel-1]#* }
+  mkdir -p "$ZB_FW_DIR"
+  curl -fL "$url" -o "$ZB_FW_DIR/$name" || { err "Download failed"; return 1; }
+  sha256sum "$ZB_FW_DIR/$name" | tee "$ZB_FW_DIR/$name.sha256"
+  ok "Downloaded: $ZB_FW_DIR/$name"
+  warn "This build is for the device «$kw», not for the panel's module — it is only saved, not written."
+  zb_fw_compare "$ZB_FW_DIR/$name"
+  echo "A verified image can be written in menu 6 → 6 (own .gbl file)."
+}
+
+# ------------------------------------------- EFR32 module firmware/parameter backup
+zb_latest_profile() { ls -1dt "$ZB_FW_DIR"/module-* 2>/dev/null | head -1; }
+
+zb_fw_backup() { # everything that can be read from the module without opening the panel
+  zb_flash_ready || return
+  local ip d; ip=$(panel_ip); d="$ZB_FW_DIR/module-$(stamp)"; mkdir -p "$d"
+  zb_set_baud 115200 || return
+  say "1/4 Firmware and stack configuration (universal-silabs-flasher probe)"
+  local g; mapfile -t g < <(usf_global)
+  universal-silabs-flasher --device "socket://$ip:$ZB_PORT" "${g[@]}" probe 2>&1 \
+    | sed 's/\x1b\[[0-9;]*m//g' | tee "$d/probe.txt"
+
+  say "2/4 Zigbee network and identifiers (bellows)"
+  if ! have bellows; then
+    echo "  bellows saves a Zigbee network backup (PAN ID, keys, counters) — with it the network can be moved"
+    echo "  to new firmware or into ZHA without re-pairing devices."
+    yes_no "Install bellows with pipx (separate environment, no sudo)?" && { have pipx || sudo pacman -S --needed python-pipx; pipx install bellows; hash -r; }
+  fi
+  if have bellows; then
+    local bo=(-d "socket://$ip:$ZB_PORT" -b 115200)
+    bellows --help 2>&1 | grep -q -- '--flow-control' && bo+=(--flow-control software)
+    bellows "${bo[@]}" info   > "$d/bellows-info.txt" 2>&1 && ok "bellows info → bellows-info.txt" || warn "bellows info: see bellows-info.txt"
+    if bellows --help 2>&1 | grep -qE '^\s+backup'; then
+      bellows "${bo[@]}" backup > "$d/zigbee-network-backup.json" 2>"$d/bellows-backup.err" \
+        && [[ -s "$d/zigbee-network-backup.json" ]] && ok "Zigbee network backup → zigbee-network-backup.json (secret: network keys!)" \
+        || warn "Network backup failed (maybe no network is formed on the module) — see bellows-backup.err"
+    fi
+  else warn "bellows is not installed — skipping the network backup."; fi
+
+  say "3/4 Stock firmware images on the panel"
+  local files f
+  files=$(rsh "find /system /vendor /odm /product /system_ext /data -maxdepth 6 -type f \( -iname '*.gbl' -o -iname '*.ebl' -o -iname '*efr32*.s37' -o -iname '*ncp*.hex' \) 2>/dev/null | head -40")
+  if [[ -n "$files" ]]; then
+    mkdir -p "$ZB_FW_DIR/vendor"
+    for f in $files; do rexec_out "cat '$f'" > "$ZB_FW_DIR/vendor/$(basename "$f")" && ok "Saved: $f"; done
+  else warn "No ready module firmware image on the panel."; fi
+
+  say "4/4 Module profile"
+  local ver ctune txp eui
+  ver=$(grep -oE "version '[^']+'" "$d/probe.txt" | head -1 | cut -d"'" -f2)
+  ctune=$(sed -n 's/^CONFIG_CTUNE_VALUE=//p' "$d/probe.txt")
+  txp=$(sed -n 's/^CONFIG_TX_POWER_MODE=//p' "$d/probe.txt")
+  eui=$(grep -oiE '([0-9a-f]{2}:){7}[0-9a-f]{2}' "$d/bellows-info.txt" 2>/dev/null | head -1)
+  [[ -z "$eui" ]] && eui=$(strings -n 6 "$WORKDIR"/zigbee-*/mqtt-connect.bin 2>/dev/null | grep -m1 -oE 'gw[0-9A-F]{16}' | cut -c3-)
+  {
+    echo "# SMT156 Zigbee module profile — $(date '+%F %T')"
+    echo
+    echo "| Parameter | Value | Source |"
+    echo "| --- | --- | --- |"
+    echo "| Firmware | EZSP NCP, EmberZNet ${ver:-?} | probe |"
+    echo "| UART | $ZB_TTY, 115200 baud, software flow control (XON/XOFF) | lmiot-efr32 -n 1 -b 115200 |"
+    echo "| CTUNE (crystal tuning) | ${ctune:-?} | probe (CONFIG_CTUNE_VALUE) |"
+    echo "| TX power mode | ${txp:-?} | probe |"
+    echo "| EUI64 | ${eui:-?} | bellows / gateway MQTT packet |"
+    echo "| Gecko bootloader | $(grep -q 'GECKO_BOOTLOADER' "$d/probe.txt" && grep -qi 'Detected ApplicationType.GECKO' "$d/probe.txt" && echo 'responds' || echo 'not probed (the application is running — this is normal)') | probe |"
+    echo "| Chip and module | ? — from the module marking | photo |"
+    echo "| UART TX/RX, RTS/CTS, PTI, LNA/PA pins | ? — needs an SWD dump or module documentation | — |"
+    echo
+    echo "## EmberZNet stack configuration"
+    echo '```'; grep -E '^CONFIG_' "$d/probe.txt"; echo '```'
+    cat <<'EOT'
+
+## What is missing to build a «Sonoff-like» firmware for this module
+
+The firmware cannot be read from the EFR32 over UART (the Gecko bootloader has no read command).
+To carry the parameters into a silabs-firmware-builder build, besides the data above you need:
+1. Chip: the marking on the module (EFR32MG21A020F768IM32 etc.).
+2. UART pins (TX/RX), presence of RTS/CTS, PTI, LNA/PA control — from the module documentation or a flash dump.
+3. A full flash dump («as is» backup, with tokens and bootloader) — only via SWD:
+   a J-Link / ST-Link / CMSIS-DAP programmer on the module's SWCLK, SWDIO, GND, 3V3 (and RESET) pads, then
+     commander readmem --device <chip> --region @mainflash --outfile efr32-full.bin   (Series 2; plus @userdata — tokens)
+   or OpenOCD:  openocd -f interface/cmsis-dap.cfg -f target/efm32s2.cfg -c "init; dump_image efr32-full.bin 0x0 0x100000; exit"
+   (size — per the chip's flash size; if debug lock is enabled, reading is impossible).
+With such a dump the firmware can be restored one-to-one and the pin setup can be worked out.
+EOT
+  } > "$d/module-profile.md"
+  ok "Profile: $d/module-profile.md"
+  sed -n '3,12p' "$d/module-profile.md"
+}
+
+zb_fw_compare() { # zb_fw_compare <.gbl file> — compare an image with the module profile
+  local f="$1" p meta type baud mver fver target
+  p=$(zb_latest_profile)
+  [[ -n "$p" ]] || { warn "No module profile yet — run menu 6 → 5 first."; return 1; }
+  usf_ensure || return 1
+  meta=$(zb_fw_meta "$f"); type=${meta% *}; baud=${meta#* }
+  fver=$(grep -oE '"(ezsp_version|sdk_version)": *"[^"]*"' "$f.meta.txt" | head -1 | cut -d'"' -f4)
+  [[ -z "$fver" ]] && fver=$(grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?' <<<"$(basename "$f")" | head -1)
+  mver=$(grep -oE 'EmberZNet [0-9.]+' "$p/module-profile.md" | head -1)
+  target=$(grep -oiE 'zbdonglee|zbdonglem|mg24|skyconnect|zbt-?[12]|yellow|slzb-[0-9a-z]+' <<<"$(basename "$f")" | head -1)
+  say "Comparison: $(basename "$f") ↔ panel module"
+  local ft="unknown"
+  case "$type" in ncp-uart-sw) ft="software (XON/XOFF)";; ncp-uart-hw|ot-rcp|rcp-uart-802154) ft="hardware (RTS/CTS)";; esac
+  {
+    echo "# Comparison of $(basename "$f") with the SMT156 module — $(date '+%F %T')"
+    echo
+    echo "| Parameter | Panel module | Image | Compatible? |"
+    echo "| --- | --- | --- | --- |"
+    echo "| Type | EZSP NCP (Zigbee) | $type | $([[ $type == ncp-uart-* ]] && echo yes || echo 'no — different protocol (Thread/RCP)') |"
+    echo "| Flow control | software | $ft | $([[ $type == ncp-uart-sw ]] && echo yes || echo 'no — needs RTS/CTS') |"
+    echo "| Speed | 115200 | $baud | $([[ $baud == 115200 ]] && echo yes || echo 'different — the bridge is reconfigured') |"
+    local vnote="newer — supported by ZHA/bellows, the network moves over via the backup (menu 6 → 5)"
+    [[ -z "$fver" ]] && vnote="image version not detected"
+    [[ -n "$fver" && "${mver#EmberZNet }" == "${fver%.*}"* ]] && vnote="same stack version"
+    echo "| Version | ${mver:-?} | ${fver:-?} | $vnote |"
+    echo "| Target board | panel module (chip per marking) | ${target:-not specified} | not confirmed — UART/RF pins unknown |"
+    echo "| CTUNE | $(sed -n 's/^CONFIG_CTUNE_VALUE=//p' "$p/probe.txt") | set by the build or a token | use this value when building for the module |"
+    echo
+    echo "Conclusion: the image $( [[ $type == ncp-uart-sw && $baud == 115200 ]] && echo 'matches the module in protocol, speed and flow control' || echo 'does NOT match the module in protocol/flow control' ). "
+    echo "Write it only after confirming the chip and UART pins (marking, documentation or SWD dump)."
+    echo "The reliable way is to build a recent ncp-uart-sw in silabs-firmware-builder with a manifest for this module:"
+    echo "chip per marking, USART on the module pins, 115200, no RTS/CTS, CTUNE from the profile."
+  } | tee "$f.compare.md"
+  ok "Comparison saved: $f.compare.md"
+}
+
+zb_baud_menu() {
+  zb_need_root || return
+  [[ "$(zb_mode)" == bridge ]] || { err "The bridge is not enabled (menu 6 → 2)"; return 1; }
+  local cur; cur=$(rsh "cat $ZB_DIR/bridge.conf 2>/dev/null" | sed -n 's/^BAUD=//p')
+  echo "Current bridge speed: ${cur:-115200}"
+  local b; b=$(ask "New speed (115200 — stock NCP/bootloader, 460800/230400 — RCP)" "${cur:-115200}")
+  [[ "$b" =~ ^(57600|115200|230400|460800|921600)$ ]] || { err "Invalid speed"; return 1; }
+  zb_set_baud "$b"
+}
+
+menu_zigbee() {
+  echo "${B}6. Zigbee → Home Assistant${N}  (EFR32 module on $ZB_TTY)"
+  echo "  1) Status"
+  echo "  2) Enable the bridge for ZHA (EZSP over TCP $ZB_PORT) — recommended"
+  echo "  3) Restore the stock lmiot-efr32 gateway"
+  echo "  4) MQTT mode (keep the vendor gateway) — instructions"
+  echo "  ── EFR32 module firmware (through the bridge; needs universal-silabs-flasher) ──"
+  echo "  5) Back up module firmware and parameters (version, configuration, CTUNE, Zigbee network) → profile"
+  echo "  6) Flash your own .gbl file"
+  echo "  7) Download firmware (darkxst: Sonoff ZBDongle-E etc.) and compare with the module profile — no writing"
+  echo "  8) Bridge speed (115200 / 230400 / 460800)"
+  echo "  9) Compare any .gbl with the module profile"
+  echo "  0) Back"
+  case "$(ask "Choice" 1)" in
+    1) zb_status ;; 2) zb_enable_bridge ;; 3) zb_restore_vendor ;; 4) zb_mqtt_help ;;
+    5) zb_fw_backup ;; 6) zb_flash_file ;; 7) zb_fw_catalog ;; 8) zb_baud_menu ;;
+    9) local gf; gf=$(ask "Path to .gbl"); zb_fw_compare "${gf/#\~/$HOME}" ;;
+    *) return ;;
+  esac
+}
+
+# =============================================================================
+#  5. README
+# =============================================================================
+menu_readme() {
+  local src="$SCRIPT_DIR/README.md" out="$WORKDIR/README.md" dev="$WORKDIR/README-device.md"
+  if [[ -f "$src" ]]; then cp -f "$src" "$out"; else warn "README.md not found next to the script ($SCRIPT_DIR)."; fi
+  {
+    echo "# My SMT156 panel — latest diagnostics data"
+    echo
+    if [[ -f "$WORKDIR/diag-latest/summary.md" ]]; then sed '1d' "$WORKDIR/diag-latest/summary.md"
+    else echo "Diagnostics have not been run yet: menu 4 → 1."; fi
+    echo
+    echo "## Backups"
+    ls -1dt "$WORKDIR"/backup-* 2>/dev/null | while read -r b; do echo "- $(basename "$b") — $(du -sh "$b" | cut -f1)"; done
+    echo
+    echo "Configuration: PANEL_IP=${PANEL_IP:-?}, HA_URL=$HA_URL"
+  } > "$dev"
+  ok "General README: $out"; ok "README for your panel: $dev"
+  yes_no "Open the README now?" && ${PAGER:-less} "$out" "$dev"
+}
+
+# =============================================================================
+main_menu() {
+  load_conf
+  while true; do
+    echo
+    echo "${B}SMT156 service v$VERSION${N}   connection: ${SERIAL:-none}${LINK:+ ($LINK)}   folder: $WORKDIR"
+    echo "  1) Backup (Ethernet/Wi-Fi network or USB)"
+    echo "  2) Panel Assistant rollback"
+    echo "  3) Flash a new version + install Panel Assistant"
+    echo "  4) SMT156 diagnostics"
+    echo "  5) Device README"
+    echo "  6) Zigbee → Home Assistant (ZHA or MQTT)"
+    echo "  c) Change connection      q) Quit"
+    local c; read -r -p "Choice: " c || { echo; exit 0; }   # Ctrl+D — quit
+    case "$c" in
+      1) menu_backup ;; 2) menu_rollback ;; 3) menu_flash ;; 4) menu_diag ;; 5) menu_readme ;; 6) menu_zigbee ;;
+      c|C) SERIAL=""; LINK=""; ROOT=""; connect_panel ;;
+      q|Q|0) exit 0 ;;
+      *) warn "Unknown item" ;;
+    esac
+  done
+}
+
+case "${1:-}" in
+  backup)   load_conf; menu_backup ;;
+  rollback) load_conf; menu_rollback ;;
+  flash)    load_conf; menu_flash ;;
+  diag)     load_conf; diagnostics ;;
+  zigbee)   load_conf; zigbee_info ;;
+  zha)      load_conf; menu_zigbee ;;
+  readme)   load_conf; menu_readme ;;
+  -h|--help) awk 'NR>1 && /^set -uo/ {exit} NR>1' "$0" | sed 's/^# \{0,1\}//' ;;
+  *)        main_menu ;;
+esac

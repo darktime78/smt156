@@ -1,0 +1,327 @@
+# ELC SMT156 — device README
+
+[Русский](README.ru.md) | **English**
+
+A 15.6" wall panel on Rockchip RK3566 running Android 13. This README collects everything needed to use it with Home Assistant OS: specifications, the vendor hardware API, HA integrations and the `smt156.sh` service script.
+
+Sources: vendor documentation (`android13-Smart Home Interface Call.pdf`, the `smt-demo` demo project, `ZigBee_mqtt_broker_English_Version.doc` — not included in the repository, ask your seller), the ELC website, the Panel Assistant project. Items marked "verify" have not been confirmed on hardware.
+
+### Repository contents
+
+| File | Purpose |
+| --- | --- |
+| `smt156.sh` | Service script, English version — generated from `smt156.ru.sh` |
+| `smt156.ru.sh` | The same script in Russian (source of truth) |
+| `bridge/panel_bridge.py` | MQTT bridge for Termux on the panel: relays, IO, IR, climate |
+| `i18n/smt156.en.tsv`, `tools/i18n.py` | Script translation: line catalog and the `smt156.sh` build |
+| `README.md`, `README.ru.md` | Documentation in English and Russian |
+
+The script language follows the locale (`LANG=ru_RU…` → Russian, anything else → English) or is set explicitly: `./smt156.sh --lang ru`, `SMT156_LANG=en`. Keep both script files in the same folder.
+
+---
+
+## 1. Specifications
+
+| Parameter | Value |
+| --- | --- |
+| SoC | Rockchip RK3566, 4× Cortex-A55 |
+| RAM / storage | 2 GB (opt. 4 GB) / eMMC 32 GB (opt. 64 GB) |
+| Screen | 15.6", 1920×1080, capacitive 10-point touch (goodix-ts controller) |
+| OS | Android 13, model `rk3566_t`, build `ZX-SMT156-R128V1.2B-15.6-1920x1080-…` |
+| Network | Ethernet (PoE+ on some versions), Wi-Fi 6E, Bluetooth |
+| Smart home radio | 802.15.4 (Zigbee — Silicon Labs gateway; Thread — per the vendor) |
+| Interfaces | 2 relays, 2 IO lines, 2× RS485, IR receiver, RGB light, temperature and humidity sensor, speaker, microphone |
+| Power | 12 V / 2 A or PoE+ (802.3at) |
+| Root | the stock firmware has `su` (vendor documentation: `adb shell` → `su`) |
+
+## 2. Vendor hardware API
+
+All devices are available to ordinary apps through `/dev` nodes (permissions `crwxrwxrwx`, SELinux Permissive); no root needed.
+
+### 2.1. Summary
+
+| Node / device | What it is | How to control it |
+| --- | --- | --- |
+| `/dev/gpio_control` | Relays and IO lines | `ioctl`, library `libgpio_control.so`, class `com.sys.gpio.gpioJni` |
+| `/dev/ledjni` | RGB light | `ioctl`, library `libjnielc.so`, class `com.example.elcapi.jnielc` |
+| input `sun-ths` | Temperature | `EV_ABS` event, axis `ABS_THROTTLE` (0x06) |
+| input `sun-hum` | Humidity | `EV_ABS` event, axis 0x1d |
+| input `fdd70030.pwm` | IR receiver | Android key events |
+| input `adc-keys`, `rk805 pwrkey` | Buttons, power | Android key events |
+| `/dev/ttyS5`, `/dev/ttyS9` | RS485 #1 (RS-1) and #2 (RS-2) | ordinary serial port |
+| MQTT :1883, topics `gw/<EUI64>/…` | Silicon Labs Zigbee gateway | Z3Gateway JSON commands |
+
+The Java package names (`com.sys.gpio`, `com.example.elcapi`) must not be changed — the JNI libraries look for exactly these.
+
+### 2.2. Relays and IO — `/dev/gpio_control`
+
+Java: `gpioJni.ioctl_gpio(int gpio, int cmd, int value)`
+
+- `cmd = 0` — set level `value` (1 high, 0 low);
+- `cmd = 1` — read the level, returns 0 or 1.
+
+Internally the library opens `/dev/gpio_control` (O_RDWR) and calls `ioctl(fd, request, &gpio)`:
+
+| Action | request | Argument |
+| --- | --- | --- |
+| On (high level) | `0x40000001` | pointer to `int gpio` |
+| Off (low level) | `0x40000000` | pointer to `int gpio` |
+| Read | `0x80000000` | pointer to `int gpio`; the result is the ioctl return value |
+
+| GPIO | Purpose per the vendor PDF | In the smt-test demo app |
+| --- | --- | --- |
+| 0 | IO-1 (input/output) | IO-1 |
+| 1 | IO-2 (input/output) | IO-2 |
+| 2 | Relay 2 (IN2) | Relay-1 |
+| 3 | Relay 1 (IN1) | Relay-2 |
+
+The PDF and the demo app number the relays differently — check which relay clicks and label the terminals. Public sources list GPIO 4 and 5 for the related SMT97T; for the SMT156 use 2 and 3.
+
+Python example (Termux on the panel):
+
+```python
+import fcntl, os, struct
+fd = os.open("/dev/gpio_control", os.O_RDWR)
+def gpio_set(g, on): fcntl.ioctl(fd, 0x40000000 | (1 if on else 0), bytearray(struct.pack("i", g)), True)
+def gpio_get(g):     return fcntl.ioctl(fd, 0x80000000, bytearray(struct.pack("i", g)), True)
+gpio_set(3, True); print(gpio_get(3))   # relay 1 on → 1
+```
+
+### 2.3. RGB light — `/dev/ledjni`
+
+```
+seekstart()            → open("/dev/ledjni", O_RDONLY)
+ledseek(0xA1, 0..15)   → red, brightness 0–15
+ledseek(0xA2, 0..15)   → green
+ledseek(0xA3, 0..15)   → blue
+ledoff()               → ioctl(fd, 0x99, 0) — turn off
+seekstop()             → close(fd)
+```
+
+The channels are independent: for a pure colour set the other channels to 0. Panel Assistant already exposes the light as a `light` entity — do not control it from two apps at once.
+
+### 2.4. Temperature and humidity
+
+The GXHT30 sensor shows up as two input devices: `sun-ths` (temperature, axis `ABS_THROTTLE`) and `sun-hum` (humidity, axis 0x1d). The `eventN` numbers differ between revisions (event4/event5; on versions with a light sensor event6/event7), so look the device up by name.
+
+```bash
+adb shell getevent -lt                  # event stream
+adb shell getevent -p /dev/input/event5 # current axis value
+#  /dev/input/event5: 0003 001d 0000002d   → 0x2d = 45 %
+```
+
+In the vendor documentation the values are whole degrees and percent in hex. If you see numbers around 2500, they are hundredths — divide by 100 (the diagnostics detects the scale itself). The case is warmed by the electronics: after an hour of operation compare with a reference thermometer and set an offset.
+
+### 2.5. IR receiver
+
+The external plug-in IR receiver (device `fdd70030.pwm`) delivers remote buttons as Android keys: 19 up, 20 down, 21 left, 22 right, 66 OK. There is no IR transmitter — to control appliances you need an external unit (Broadlink, ESPHome).
+
+### 2.6. RS485
+
+Two ports: RS-1 = `/dev/ttyS5`, RS-2 = `/dev/ttyS9`. The demo project uses `android_serialport_api` (default speed 115200) and the `libttyprint.so` test (`uart(5)`, `uart(9)`). By default the ports are `crw-rw---- system` — an ordinary app needs root or `chmod`. For Home Assistant: a `socat` bridge in Termux → the Modbus `rtuovertcp` integration (see section 4).
+
+### 2.7. Zigbee — built-in Silicon Labs gateway (Z3Gateway + MQTT)
+
+The 802.15.4 module is a Silicon Labs EFR32 acting as a Zigbee coordinator. On an SMT156 with firmware `ZX-SMT156-R128V1.2A-GG-15.6-J4.16-20240817` it is served by the init service `zigbee` (`/system/bin/zigbee.sh`), which starts the host program `lmiot-efr32 -n 1 -p /dev/ttyS6 -b 115200` — the module sits on **/dev/ttyS6, 115200 baud**. Detailed report: `./smt156.sh zigbee`. The gateway host program (based on Z3Gateway) talks MQTT: the vendor app runs an MQTT broker on port 1883 on the panel and the gateway connects to it. Commands go to the topic `gw/<gateway EUI64>/commands` as JSON:
+
+```json
+{"commands":[{"command":"plugin network-creator start 1","postDelayMs":0}]}
+```
+
+| Action | Commands |
+| --- | --- |
+| Form a Zigbee network | `plugin network-creator start 1` |
+| Permit joining | `plugin network-creator-security open-network` |
+| Light on | `zcl on-off on`, then `plugin device-table send {device_EUI64} <endpoint>` |
+| Light off | `zcl on-off off`, then `plugin device-table send {device_EUI64} <endpoint>` |
+
+In the vendor example the gateway EUI is `38398FFFFEBF0FA8`, the device `60A423FFFE0909BF`, endpoint `02`; your panel has its own EUI (the diagnostics looks for it in the `gw/…` topics). The gateway publishes replies and events to neighbouring `gw/<EUI64>/…` topics — watch them with `mosquitto_sub -h <panel IP> -t 'gw/#' -v`.
+
+## 3. Panel Assistant on the SMT156
+
+| Feature | Status |
+| --- | --- |
+| Dashboard, brightness, screen | Works without root |
+| RGB light | Works (`/dev/ledjni`) |
+| Proximity and light sensors | Confirmed |
+| Temperature/humidity | Optional, not verified on hardware |
+| Relays | Not in the SMT156 profile yet → WallPanelControl or the `bridge/panel_bridge.py` bridge |
+| Voice (mic/speaker) | Enable manually: Configure → Voice |
+| WebView | Google WebView, no replacement needed |
+
+Installation: Home Assistant → Devices & services → Panel Assistant → "Add a panel on your network" (network ADB required) or "Install using USB" in Chrome/Edge. Script: menu 3 → 4.
+
+## 4. Connecting the features to Home Assistant
+
+| Feature | Path into HA | Status |
+| --- | --- | --- |
+| Dashboard, light, brightness, sensors | Panel Assistant | ready |
+| Relays, IO | WallPanelControl or `panel_bridge.py` (MQTT) | works without root |
+| Temperature/humidity | Panel Assistant; fallback — `panel_bridge.py` | verify the scale |
+| IR remote | `panel_bridge.py` → topic `panel/<node>/ir` | needs access to `/dev/input` |
+| RS485 / Modbus | `socat` in Termux → Modbus `rtuovertcp` | needs root or `chmod` |
+| Bluetooth proxy | Ava (ESPHome) → Bermuda | experimental |
+| Zigbee (built-in) | ZHA via the `socket://IP:6638` bridge (menu 6) or MQTT mode | ZHA recommended |
+| Matter / Thread | Matter Server on HAOS; Thread — separate module | recommended |
+
+### 4.1. Built-in Zigbee in HA via ZHA (recommended)
+
+The EFR32 module is on `/dev/ttyS6`, 115200 baud, ASH protocol with software flow control (`lmiot-efr32 -n 1` = XON/XOFF). It is a standard Silicon Labs (EZSP) module that ZHA works with.
+
+The init service `zigbee` runs `/system/bin/zigbee.sh`, which starts the gateway copy `/data/vensi/lmiot-efr32` (if the copy is missing, it is created from `/system/xbin/lmiot-efr32`). `smt156.sh` (menu 6 → 2) replaces only this copy with a `ttyS6 ↔ TCP 6638` bridge (toybox `nc -L`) and keeps the original as `lmiot-efr32.orig`. The `/system` partition is not changed; the same service starts the bridge on every boot. Rollback — menu 6 → 3.
+
+ZHA setup: Devices & services → Add integration → Zigbee Home Automation → enter manually:
+
+| Parameter | Value |
+| --- | --- |
+| Radio type | EZSP |
+| Port | `socket://<panel IP>:6638` |
+| Speed | 115200 |
+| Flow control | software |
+
+Devices paired with the vendor app will most likely need to be paired again. Port 6638 is open on the LAN without a password — keep the panel on a trusted network. It works most reliably over Ethernet with a reserved IP.
+
+### 4.2. MQTT mode (the vendor gateway stays, experimental)
+
+The `lmiot-efr32` gateway is an MQTT client: `tcp://localhost:1883`, MQTT 3.1.1, login `lmiot`, password `lmiot-os3124`, client-id `gw<EUI64>` (`./smt156.sh zigbee` shows your panel's EUI64). Without the vendor app there is no broker on the panel. You can run one in Termux (`pkg install mosquitto`) bridged to the HA Mosquitto:
+
+```
+listener 1883 127.0.0.1
+allow_anonymous true
+connection ha
+address <HA IP>:1883
+remote_username <HA MQTT user>
+remote_password <password>
+topic gw/# both 0
+```
+
+Commands are sent from HA:
+
+```yaml
+action: mqtt.publish
+data:
+  topic: gw/<EUI64>/commands
+  payload: '{"commands":[{"command":"plugin network-creator-security open-network","postDelayMs":0}]}'
+```
+
+This is low-level control without ready-made entities; for everyday use choose ZHA (4.1).
+
+### 4.3. Reflashing the EFR32 Zigbee module (newer Zigbee NCP, Sonoff, Thread)
+
+Flashing goes through the bridge (menu 6 → 2) with `universal-silabs-flasher` on the PC. If it is missing, the script offers to install it with pipx — into a separate Python virtual environment (`~/.local/share/pipx/venvs/universal-silabs-flasher`, command in `~/.local/bin`), without sudo and without touching the system Python; remove it with `pipx uninstall universal-silabs-flasher`. Over `socket://IP:6638` the tool switches the module into the Gecko bootloader and sends the `.gbl` image via XMODEM. The bridge runs without hardware flow control and passes XON/XOFF bytes through — XMODEM needs that.
+
+| Menu 6 item | What it does |
+| --- | --- |
+| 5 | **Back up module firmware and parameters** → `~/smt156/zigbee-fw/module-<date>/`: `probe.txt` (EmberZNet version and full stack configuration dump), `bellows-info.txt` and `zigbee-network-backup.json` (Zigbee network backup: PAN ID, keys, counters — secret), stock `.gbl/.ebl` from the panel (`vendor/`), and the resulting `module-profile.md` |
+| 6 | Flashes your own `.gbl`: reads the metadata (type, speed), warns about risks, switches the bridge speed after writing |
+| 7 | Downloads an image from the latest darkxst/silabs-firmware-builder release (Sonoff ZBDongle-E by default) and **only compares** it with the module profile (`<file>.compare.md`). Writes nothing |
+| 8 | Changes the bridge speed (115200 — stock NCP and bootloader; 230400/460800 — RCP) |
+| 9 | Compares any `.gbl` with the module profile, e.g. the official Sonoff `ncp-uart-sw_EZNet6.10.3_V1.0.1.gbl` |
+
+#### Module profile of a stock panel (from a probe report)
+
+| Parameter | Value |
+| --- | --- |
+| Firmware | EZSP NCP, EmberZNet 6.10.3.0 build 297 |
+| UART | `/dev/ttyS6`, 115200, software flow control (XON/XOFF) |
+| CTUNE (crystal tuning) | 140 |
+| TX power mode | 0 |
+| Stack tables | PACKET_BUFFER_COUNT 250, NEIGHBOR_TABLE_SIZE 16, SOURCE_ROUTE_TABLE_SIZE 7, KEY_TABLE_SIZE 12, MAX_END_DEVICE_CHILDREN 32 |
+| Gecko bootloader | did not answer the probe — normal while the application is running |
+| Chip and UART/RF pins | unknown — from the module marking or an SWD dump |
+
+**Can the Sonoff firmware be adapted?** The official ZBDongle-E `ncp-uart-sw` EmberZNet 6.10.3 firmware matches the panel module in protocol, version, speed and flow control. But it is built for the dongle board: the EFR32MG21 chip, its UART pins and crystal. Parameters inside a finished `.gbl` cannot be changed — it is signed and compressed. Adapting means a new `ncp-uart-sw` build in silabs-firmware-builder with a manifest for the panel module: chip per marking, USART on the module pins, 115200 without RTS/CTS, CTUNE 140, table sizes taken from the profile or increased. Two things are still missing for the manifest: the chip marking and the pin wiring. The wiring comes from the module documentation or an SWD flash dump.
+
+**A full "as is" firmware backup** is only possible via SWD. The Gecko bootloader has no read command, so the firmware cannot be read over UART. You need a programmer (J-Link, ST-Link, CMSIS-DAP) on the module's SWCLK, SWDIO, GND and 3V3 pads:
+```bash
+commander readmem --device <chip> --region @mainflash --outfile efr32-full.bin    # Simplicity Commander, EFR32 Series 2
+commander readmem --device <chip> --region @userdata  --outfile efr32-userdata.bin
+openocd -f interface/cmsis-dap.cfg -f target/efm32s2.cfg -c "init; dump_image efr32-full.bin 0x0 0x100000; exit"
+```
+Take the size from the chip's flash size. If debug lock is enabled on the chip, reading will fail. Such a dump restores the module one-to-one, including the bootloader and tokens (EUI64, CTUNE).
+
+Disable the ZHA integration in HA before flashing, otherwise it will reconnect in the middle of writing.
+
+**Risks — read before writing:**
+
+- **Firmware is tied to hardware.** Not only the chip (EFR32MG21/MG24/MG13) matters, but also the UART wiring (TX/RX, RTS/CTS), the crystal and the module amplifier. Images for Sonoff ZBDongle-E, SkyConnect, SLZB are built for their boards. If such an image boots but listens on the wrong pins, the module goes silent and can only be recovered with an SWD programmer (opening the panel).
+- **Flow control.** The stock module firmware uses software flow control (XON/XOFF, `lmiot-efr32 -n 1`). `ncp-uart-hw` builds and nearly all RCP builds require RTS/CTS — those lines are probably not wired on the panel. The safe option is an `ncp-uart-sw` built for this module.
+- **There may be no way back.** Firmware cannot be read from the chip through the bootloader. If item 5 found no stock `.gbl` on the panel, the original firmware can only come from the vendor (ELC/lmiot) or via SWD.
+- **An interrupted write is not fatal.** The Gecko bootloader stays; an incomplete flash can be repeated. The danger is a wrong firmware written completely.
+- **Thread on this module.** After `ot-rcp` ZHA will not work. HA needs OpenThread Border Router with `network_device: IP:6638` — RCP over TCP is officially unsupported and unstable. For Thread a separate module on the HAOS host is more reliable.
+
+The safest order: item 5 (backup and profile) → photograph the radio module marking → item 7 or 9 (comparison) → build an `ncp-uart-sw` for this module → an SWD dump if possible → item 6. To move the network to the new firmware, restore `zigbee-network-backup.json` (ZHA does this when migrating the radio).
+
+## 5. The `smt156.sh` service script
+
+```bash
+sudo pacman -S --needed android-tools android-udev gptfdisk zstd pv mosquitto curl python-pipx
+yay -S rkdeveloptool-git
+pipx install universal-silabs-flasher       # only for reflashing the Zigbee module
+pipx install bellows                        # Zigbee network backup (menu 6 → 5), optional
+chmod +x smt156.sh smt156.ru.sh
+./smt156.sh                                 # menu (English; with a Russian locale it opens smt156.ru.sh)
+./smt156.sh --lang en diag                  # diagnostics right away, forced English
+```
+
+| Menu item | What it does |
+| --- | --- |
+| 1. Backup | Asks for the connection: network (panel IP, ADB 5555) or USB. Options: full over ADB with root (whole eMMC and/or partitions, SHA-256 check, data read live), full over USB in Loader mode (no root, fully consistent copy), light without root (properties, APKs, settings, launcher), comparison of methods. Splits the image into partitions, writes `SHA256SUMS.txt` and `backup-method.txt` (see 5.1). |
+| 2. Panel Assistant rollback | Removes PA (and optionally Termux/WallPanelControl/Ava), restores the stock launcher, reinstalls stock APKs; Android factory reset; restore partitions from a backup (Loader, `wlx`); write a full image (last resort, type `YES`). |
+| 3. Firmware + PA | File check (RKFW/RKAF/GPT), unpacking, `ZX-SMT156` string check, partition table comparison; per-partition flashing without the bootloader or a full flash via `upgrade_tool uf`; PA install. |
+| 4. Diagnostics | `summary.md` report + archive: firmware, root, network and MAC, partitions, apps, WebView, `/dev` nodes, temperature/humidity (with scale), IR, RS485, radio module processes and UART, open ports, Zigbee gateway EUI, OTBR. Installs the vendor test app `smt-demo.apk`, live `getevent` stream. |
+| 5. README | Copies this file to the work folder and creates `README-device.md` with your panel's data from the last diagnostics. |
+| 6. Zigbee → HA | Status; EFR32 bridge for ZHA (EZSP over TCP 6638, survives reboots, /system untouched); restore the stock gateway; MQTT mode instructions; module firmware and parameter backup, comparison with downloaded images, `.gbl` flashing, bridge speed (section 4.3). |
+
+### 5.1. Network vs USB backup — how complete are they
+
+In scope both methods are equally complete: the whole eMMC is read from sector 0 to the end. The only difference is whether Android is running during the read.
+
+| | Network / USB via ADB (menu 1 → 1) | USB in Loader mode (menu 1 → 2) |
+| --- | --- | --- |
+| What is read | whole eMMC (`/dev/block/mmcblk2`), sector 0 → end | whole eMMC, sector 0 → end |
+| Bootloader, GPT, serial number and MAC | yes | yes |
+| Hardware areas `mmcblk2boot0/1` | yes, as separate files | no |
+| Android during the read | running | off |
+| `boot`, `super`, `vbmeta`, `dtbo`, `recovery`, `uboot` | exact copy (mounted read-only) | exact copy |
+| `userdata`, `metadata`, `cache`, `misc` | live snapshot, unfinished writes possible | exact copy |
+| Root | required (`su` is in the firmware) | not required |
+| Speed, ~29 GiB | Wi-Fi — an hour or more, Ethernet is faster | USB 2.0 — ~30–60 min |
+| Verification | size + SHA-256 of small partitions | image size |
+
+For a firmware rollback the network backup is complete: everything needed to boot is copied exactly. When `userdata` is restored from a live snapshot, the file system may need a check and the latest changes may be lost; a rollback usually wipes `userdata` with a factory reset anyway.
+
+Recommendation: make one reference backup over USB in Loader mode (before any changes), then back up over the network before each step. Before a network backup the script offers to stop third-party apps and runs `sync`. Use Ethernet: if Wi-Fi drops, the image will be incomplete (the script checks the size).
+
+Every backup gets a `backup-method.txt` file (`adb-live`, `loader` or `light`). The method is shown in the backup list, and when restoring `userdata`/`metadata` from `adb-live` the script warns and asks for confirmation. Comparison of the methods inside the script: menu 1 → 4.
+
+Work folder `~/smt156` (variable `SMT156_DIR`): `backup-<date>/`, `diag-<date>/`, `fw-<name>/`, `smt156.conf` (panel IP, HA address).
+
+### 5.2. Translating the script
+
+`smt156.ru.sh` is the source. `tools/i18n.py build` replaces every line containing Cyrillic with its English counterpart from `i18n/smt156.en.tsv` (`russian<TAB>english`, leading spaces stripped) and writes `smt156.sh`; code lines stay byte-for-byte identical. After changing the Russian script:
+
+```bash
+python3 tools/i18n.py check     # lines without a translation
+# add them to i18n/smt156.en.tsv
+python3 tools/i18n.py build     # regenerate smt156.sh
+bash -n smt156.sh
+```
+
+## 6. Safety
+
+- Always make a full backup before flashing (reference one — menu 1 → 2, USB in Loader mode) and verify `SHA256SUMS.txt`.
+- Never run `rkdeveloptool ef` or `upgrade_tool lf` — they erase the whole memory, including the serial number and MAC.
+- Flash only files with the `ZX-SMT156` string for your board revision.
+- Backups contain personal data and Wi-Fi passwords — do not publish them. The same goes for `zigbee-network-backup.json` (network keys).
+- Do not control one device (light, relays) from two apps at the same time.
+
+## 7. Links
+
+- Panel Assistant: https://panel-assistant.io/ and the SMT156 page: https://panel-assistant.io/hardware/panels/electron/smt156/
+- ELC SMT156: https://www.elclcd.com/products/15-6-smart-home-panel-smt156
+- rkdeveloptool (AUR): https://aur.archlinux.org/packages/rkdeveloptool-git
+- WallPanelControl: https://github.com/AlessandroTischer/WallPanelControl
+- Ava (Bluetooth proxy): https://github.com/knoop7/Ava
+- silabs-firmware-builder (darkxst): https://github.com/darkxst/silabs-firmware-builder
+- universal-silabs-flasher: https://github.com/NabuCasa/universal-silabs-flasher
