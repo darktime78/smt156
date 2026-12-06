@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 2.0 — 2026-12-06
+- EN: Firmware unpacking no longer depends on rk2918_tools (the TeeFirefly/rk2918_tools GitHub repository is gone, git asked for a login). The script now carries its own Python unpacker `rkunpack.py` (RKFW → loader + embedded RKAF → partition files, PARM header stripped from parameter.txt, optional MD5 check of firmware.img); it is written to `~/smt156/tools/rkunpack.py` on first use.
+- RU: Распаковка прошивки больше не зависит от rk2918_tools (репозитория TeeFirefly/rk2918_tools на GitHub нет, git просил логин). В скрипт встроен свой распаковщик на Python `rkunpack.py` (RKFW → загрузчик и вложенный RKAF → файлы разделов, заголовок PARM снимается с parameter.txt, по желанию проверка MD5 firmware.img); при первом запуске он записывается в `~/smt156/tools/rkunpack.py`.
+
 ## 1.9 — 2026-12-06
 - EN: If the panel is already in Loader/MaskROM, the USB ADB connection no longer shows the "enable USB debugging" instructions and does not wait 90 s: it says ADB does not work in this mode and offers to reboot the panel into Android (rkdeveloptool rd) or use menu 1 → 2. A network ADB failure also mentions Loader mode.
 - RU: Если панель уже в Loader/MaskROM, подключение по USB через ADB больше не выводит инструкцию про «Отладку по USB» и не ждёт 90 с: скрипт сообщает, что ADB в этом режиме не работает, и предлагает перезагрузить панель в Android (rkdeveloptool rd) или использовать меню 1 → 2. При ошибке сетевого ADB тоже подсказывает про Loader.

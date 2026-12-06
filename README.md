@@ -12,6 +12,7 @@ Sources: vendor documentation (`android13-Smart Home Interface Call.pdf`, the `s
 | --- | --- |
 | `smt156.sh` | Service script, English version — generated from `smt156.ru.sh` |
 | `smt156.ru.sh` | The same script in Russian (source of truth) |
+| `tools/rkunpack.py` | Rockchip firmware unpacker (the same one embedded in the script) |
 | `bridge/panel_bridge.py` | MQTT bridge for Termux on the panel: relays, IO, IR, climate |
 | `i18n/smt156.en.tsv`, `tools/i18n.py` | Script translation: line catalog and the `smt156.sh` build |
 | `README.md`, `README.ru.md` | Documentation in English and Russian |
@@ -271,7 +272,7 @@ chmod +x smt156.sh smt156.ru.sh
 | --- | --- |
 | 1. Backup | Asks for the connection: network (panel IP, ADB 5555) or USB. Options: full over ADB with root (whole eMMC and/or partitions, SHA-256 check, data read live), full over USB in Loader mode (no root, fully consistent copy), light without root (properties, APKs, settings, launcher), comparison of methods. While downloading it shows percent, amount, current speed and time left (for the whole image and for each partition). Splits the image into partitions, writes `SHA256SUMS.txt` and `backup-method.txt` (see 5.1). |
 | 2. Panel Assistant rollback | Removes PA (and optionally Termux/WallPanelControl/Ava), restores the stock launcher, reinstalls stock APKs; Android factory reset; restore partitions from a backup (Loader, `wlx`); write a full image (last resort, type `YES`). |
-| 3. Firmware + PA | File check (RKFW/RKAF/GPT), unpacking, `ZX-SMT156` string check, partition table comparison; per-partition flashing without the bootloader or a full flash via `upgrade_tool uf`; PA install. |
+| 3. Firmware + PA | File check (RKFW/RKAF/GPT), unpacking with the built-in Python unpacker (`~/smt156/tools/rkunpack.py`, no external tools needed), `ZX-SMT156` string check, partition table comparison; per-partition flashing without the bootloader or a full flash via `upgrade_tool uf`; PA install. |
 | 4. Diagnostics | `summary.md` report + archive: firmware, root, network and MAC, partitions, apps, WebView, `/dev` nodes, temperature/humidity (with scale), IR, RS485, radio module processes and UART, open ports, Zigbee gateway EUI, OTBR. Installs the vendor test app `smt-demo.apk`, live `getevent` stream. |
 | 5. README | Copies this file to the work folder and creates `README-device.md` with your panel's data from the last diagnostics. |
 | 6. Zigbee → HA | Status; EFR32 bridge for ZHA (EZSP over TCP 6638, survives reboots, /system untouched); restore the stock gateway; MQTT mode instructions; module firmware and parameter backup, comparison with downloaded images, `.gbl` flashing, bridge speed (section 4.3). |

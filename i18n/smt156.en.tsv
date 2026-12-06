@@ -655,3 +655,6 @@ if yes_no "Перезагрузить панель в Android (rkdeveloptool rd)
 say "Жду загрузки Android и ADB по USB (до 3 минут)"; wait=180	say "Waiting for Android to boot and ADB over USB (up to 3 minutes)"; wait=180
 echo "  Бэкап в этом режиме: меню 1 → 2. Вернуть панель в Android: sudo rkdeveloptool rd или выключить питание."	echo "  Backup in this mode: menu 1 → 2. Return the panel to Android: sudo rkdeveloptool rd or power it off."
 rk_present && warn "Панель подключена по USB в режиме Loader/MaskROM — поэтому ADB недоступен. Бэкап в этом режиме: меню 1 → 2."	rk_present && warn "The panel is on USB in Loader/MaskROM mode — that is why ADB is unavailable. Backup in this mode: menu 1 → 2."
+rk_tools() { # распаковщик прошивок Rockchip (RKFW/RKAF) на Python — без внешних программ	rk_tools() { # Rockchip firmware unpacker (RKFW/RKAF) in Python — no external programs
+local md5=(); [[ "$magic" == RKFW ]] && yes_no "Проверить MD5 файла прошивки (ещё одно чтение файла, ~1 мин)?" && md5=(--md5)	local md5=(); [[ "$magic" == RKFW ]] && yes_no "Verify the firmware file MD5 (one more read of the file, ~1 min)?" && md5=(--md5)
+(( PIPESTATUS[0] == 0 )) || { err "Распаковка не удалась (см. $FW_OUT/unpack.txt)"; return 1; }	(( PIPESTATUS[0] == 0 )) || { err "Unpacking failed (see $FW_OUT/unpack.txt)"; return 1; }
