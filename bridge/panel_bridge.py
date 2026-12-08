@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/python
-# panel_bridge.py v3.2 — MQTT bridge for the ELC SMT156 (rk3566_t), runs in Termux on the panel.
+# panel_bridge.py v3.3 — MQTT bridge for the ELC SMT156 (rk3566_t), runs in Termux on the panel.
 # Based on the vendor documentation (android13 Smart Home Interface Call):
 #   /dev/gpio_control: GPIO0 = IO-1, GPIO1 = IO-2, GPIO2 = relay 2 (IN2), GPIO3 = relay 1 (IN1)
 #   ioctl: write 0x40000000|value, read 0x80000000, argument — pointer to int gpio
@@ -21,12 +21,18 @@ ENABLE_IR = True
 ENABLE_CLIMATE = False       # True only if Panel Assistant does not provide temperature/humidity
 TEMP_OFFSET = 0.0            # correction for case self-heating, °C
 POLL = 1.0                   # IO input polling, seconds
+LINK_TO_PANEL = False        # True: entities appear inside the Panel Assistant device (matched by MAC)
+MACS = []                    # panel MAC addresses for that; empty — read from /sys/class/net
 # -----------------------------------------------------------------------------
 # The settings above can be overridden by a JSON file (written by smt156.sh, menu 7):
 #   ~/panel_bridge/panel_bridge.json, or the path in $PANEL_BRIDGE_CONFIG
 #   {"BROKER": "192.168.1.10", "USER": "panel", "PASSWORD": "...", "RELAYS": {"1": 3, "2": 2}, ...}
-_cfg = os.environ.get("PANEL_BRIDGE_CONFIG") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "panel_bridge.json")
-if os.path.exists(_cfg):
+#   panel_bridge.link.json next to it (optional) adds {"LINK_TO_PANEL": true, "MACS": [...]}
+_here = os.path.dirname(os.path.abspath(__file__))
+for _cfg in (os.environ.get("PANEL_BRIDGE_CONFIG") or os.path.join(_here, "panel_bridge.json"),
+             os.path.join(_here, "panel_bridge.link.json")):
+    if not os.path.exists(_cfg):
+        continue
     with open(_cfg) as _f:
         for _k, _v in json.load(_f).items():
             if _k in ("RELAYS", "IO_LINES") and isinstance(_v, dict):
@@ -43,7 +49,38 @@ EVENT_FMT = "qqHHi"          # struct input_event on arm64
 EVENT_SIZE = struct.calcsize(EVENT_FMT)
 BASE = f"panel/{NODE}"
 AVAIL = f"{BASE}/status"
-DEVICE = {"identifiers": [NODE], "name": NAME, "manufacturer": "ELC", "model": "SMT156"}
+
+
+def panel_macs():
+    """MAC addresses Panel Assistant reports for this panel (the same /sys values)."""
+    found = list(MACS)
+    if not found:
+        try:
+            ifaces = sorted(os.listdir("/sys/class/net"))
+        except OSError:
+            ifaces = []
+        for iface in ifaces:
+            if not iface.startswith(("eth", "wlan")):
+                continue
+            try:
+                with open(f"/sys/class/net/{iface}/address") as f:
+                    found.append(f.read().strip())
+            except OSError:
+                pass
+    return sorted({m.lower() for m in found if m and m.strip("0:")})
+
+
+# Home Assistant joins devices that share a connection: with the panel's MAC our MQTT entities
+# land in the Panel Assistant device. No name/model here, so that device keeps Panel Assistant's.
+# A new identifier (…_panel) avoids clashing with an older separate «SMT156» MQTT device.
+_macs = panel_macs() if LINK_TO_PANEL else []
+if _macs:
+    DEVICE = {"identifiers": [f"{NODE}_panel"], "connections": [["mac", m] for m in _macs]}
+    print(f"device: linked to the Panel Assistant device by MAC {', '.join(_macs)}")
+else:
+    DEVICE = {"identifiers": [NODE], "name": NAME, "manufacturer": "ELC", "model": "SMT156"}
+    if LINK_TO_PANEL:
+        print("device: LINK_TO_PANEL is on, but no MAC address was found — separate device")
 gpio_lock = threading.Lock()
 gpio_fd = os.open(GPIO_DEV, os.O_RDWR) if (RELAYS or IO_LINES) else None
 OUTPUTS = dict(RELAYS)                                   # everything that can be controlled
@@ -174,7 +211,7 @@ def _input_loop(client):
                     client.publish(f"{BASE}/humidity", climate_value(value), retain=True)
 
 
-VERSION = "3.2"
+VERSION = "3.3"
 
 
 def main():

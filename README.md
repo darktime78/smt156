@@ -317,6 +317,8 @@ The safest order: item 5 (backup and profile) → photograph the radio module ma
 
 **IR and climate.** The bridge needs read access to `/dev/input/eventN` of the IR receiver and the climate sensor. Without it relays and IO work, IR and climate do not. With root, menu 7 → 3 opens access, but only until the panel reboots. Enable temperature and humidity only if Panel Assistant does not provide them: two sources would conflict.
 
+**In one device with Panel Assistant.** By default the bridge creates a separate MQTT device. If Panel Assistant is installed on the panel, during installation or in menu 7 → 5 you can choose «Show them in the Panel Assistant device». The bridge then sends the panel's MAC addresses to MQTT instead of a device name (`connections: [["mac", …]]`). Panel Assistant registers its device with the same MACs, and Home Assistant merges devices that share `connections`: relays, IO and IR appear on the Panel Assistant device card, while the name, model and area stay Panel Assistant's. The script takes the MACs from the panel (`/sys/class/net/eth0|wlan0/address`); if they are not passed, the bridge reads them itself. After the move the old separate «SMT156 …» device in the MQTT integration stays empty — delete it. If the merge did not happen, compare the MAC on the Panel Assistant device card with `MACS` in `~/panel_bridge/panel_bridge.link.json`.
+
 **Check and remove:** menu 7 → 2 — process, autostart and the last log lines (`~/panel_bridge/panel_bridge.log`); menu 7 → 4 — remove the bridge, then delete the device in HA's MQTT integration; menu 7 → 5 — update only the bridge program (settings and password on the panel are kept).
 
 ## 5. The `smt156.sh` service script

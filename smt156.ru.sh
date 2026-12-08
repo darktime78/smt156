@@ -20,7 +20,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="3.3"
+VERSION="3.4"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- язык интерфейса: --lang ru|en, SMT156_LANG или локаль системы ($LANG)
 THIS_LANG=ru
@@ -2021,6 +2021,19 @@ bridge_input_access() { # открыть /dev/input/eventN для ИК/клим�
   fi
 }
 
+bridge_link_json() { # bridge_link_json <файл> — показывать реле внутри устройства Panel Assistant?
+  local out="$1" link=false macs m
+  if ash pm list packages | grep -qiE "$PA_PATTERN"; then
+    echo "Реле, IO и ИК можно показать внутри устройства Panel Assistant, а не отдельным устройством MQTT."
+    echo "  Home Assistant объединяет устройства с одинаковым MAC-адресом — мост сообщит MAC панели."
+    yes_no "Показывать их в устройстве Panel Assistant?" && link=true
+  fi
+  for m in eth0 wlan0; do macs+=" $(ash cat /sys/class/net/$m/address 2>/dev/null | tr -d '\r' | grep -iE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$')"; done
+  python3 -I -c 'import json,sys; json.dump({"LINK_TO_PANEL": sys.argv[2] == "true", "MACS": sys.argv[3].split()}, open(sys.argv[1], "w"))' "$out" "$link" "$macs"
+  [[ "$link" == true ]] && echo "  MAC панели: ${macs# } (если пусто — мост прочитает их сам)"
+  [[ "$link" == true ]] && echo "  Если раньше было отдельное устройство «SMT156 …» в MQTT, после переноса удалите его, когда оно опустеет."
+}
+
 bridge_install() {
   say "Установка моста panel_bridge (реле, IO, ИК → MQTT → Home Assistant)"
   local src; src=$(bridge_src) || { err "Нет bridge/panel_bridge.py и bridge/install-termux.sh рядом со скриптом — скачайте репозиторий целиком."; return 1; }
@@ -2070,8 +2083,9 @@ json.dump({"BROKER": broker, "PORT": 1883, "USER": user, "PASSWORD": pw, "NODE":
            "RELAYS": {"1": 3, "2": 2}, "IO_LINES": {"1": 0, "2": 1}, "IO_MODE": iomode,
            "ENABLE_IR": ir == "true", "ENABLE_CLIMATE": clim == "true"}, open(out, "w"), ensure_ascii=False, indent=1)
 PYJ
+  bridge_link_json "$tmp/panel_bridge.link.json"
   a shell mkdir -p /sdcard/panel_bridge >/dev/null
-  a push "$src/panel_bridge.py" "$src/install-termux.sh" "$tmp/panel_bridge.json" /sdcard/panel_bridge/ >/dev/null \
+  a push "$src/panel_bridge.py" "$src/install-termux.sh" "$tmp/panel_bridge.json" "$tmp/panel_bridge.link.json" /sdcard/panel_bridge/ >/dev/null \
     && ok "Файлы скопированы в /sdcard/panel_bridge/" || { rm -rf "$tmp"; err "adb push не удался"; return 1; }
   rm -rf "$tmp"
   ash pm grant com.termux android.permission.READ_EXTERNAL_STORAGE  >/dev/null 2>&1
@@ -2111,8 +2125,11 @@ bridge_update() { # обновить только panel_bridge.py, настро�
   local src; src=$(bridge_src) || { err "Нет bridge/panel_bridge.py рядом со скриптом — скачайте репозиторий целиком."; return 1; }
   connect_panel || return
   detect_root
+  local tmp; tmp=$(mktemp -d)
+  bridge_link_json "$tmp/panel_bridge.link.json"
   a shell mkdir -p /sdcard/panel_bridge >/dev/null
-  a push "$src/panel_bridge.py" "$src/install-termux.sh" /sdcard/panel_bridge/ >/dev/null || { err "adb push не удался"; return 1; }
+  a push "$src/panel_bridge.py" "$src/install-termux.sh" "$tmp/panel_bridge.link.json" /sdcard/panel_bridge/ >/dev/null || { rm -rf "$tmp"; err "adb push не удался"; return 1; }
+  rm -rf "$tmp"
   ash input keyevent 224 >/dev/null 2>&1
   ash am start -n com.termux/.app.TermuxActivity >/dev/null 2>&1; sleep 4
   ash input text 'bash%s/sdcard/panel_bridge/install-termux.sh%s--update'; ash input keyevent 66
@@ -2151,7 +2168,7 @@ menu_bridge() {
   echo "  2) Состояние и лог"
   echo "  3) Открыть доступ к ИК-приёмнику и датчику климата (после каждой перезагрузки, нужен root)"
   echo "  4) Удалить"
-  echo "  5) Обновить мост (только программа, настройки сохраняются)"
+  echo "  5) Обновить мост / показывать в устройстве Panel Assistant или отдельно (настройки MQTT сохраняются)"
   echo "  0) Назад"
   case "$(ask "Выбор" 1)" in
     1) bridge_install ;;

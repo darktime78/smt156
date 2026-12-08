@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 3.4 — 2026-12-08
+- EN: panel_bridge 3.3: LINK_TO_PANEL / MACS — MQTT discovery uses the panel's MAC addresses as device `connections` (no name/model, new identifier `<node>_panel`), so Home Assistant shows relays, IO and IR inside the Panel Assistant device, which registers the same MACs. Optional `panel_bridge.link.json` overlay; menu 7 → 1 and 7 → 5 ask and push it.
+- RU: panel_bridge 3.3: LINK_TO_PANEL / MACS — в MQTT discovery мост передаёт MAC-адреса панели как `connections` устройства (без имени и модели, новый идентификатор `<node>_panel`), и Home Assistant показывает реле, IO и ИК внутри устройства Panel Assistant, которое регистрирует те же MAC. Дополнительный файл `panel_bridge.link.json`; меню 7 → 1 и 7 → 5 спрашивают и копируют его.
+
 ## 3.3 — 2026-12-08
 - EN: Zigbee network backup now uses zigpy-cli (`zigpy radio --baudrate 115200 ezsp socket://… backup`): newer bellows removed its backup command and the old code saved that message as the "backup". The result is validated as JSON with a network key and set to 0600. The stock-firmware search on the panel also checks GBL/EBL signatures at the start of files and the vendor app APKs. `pyloop_cli` wraps any pipx tool for Python 3.14.
 - RU: Бэкап сети Zigbee теперь делает zigpy-cli (`zigpy radio --baudrate 115200 ezsp socket://… backup`): в новых bellows команду backup убрали, а старый код сохранял это сообщение вместо бэкапа. Результат проверяется (JSON с ключом сети) и получает права 0600. Поиск заводской прошивки на панели проверяет и сигнатуры GBL/EBL в начале файлов, и APK приложений производителя. `pyloop_cli` запускает любую программу из pipx с обходом Python 3.14.

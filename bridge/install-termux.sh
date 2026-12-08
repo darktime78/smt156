@@ -18,6 +18,7 @@ mkdir -p "$DST" "$HOME/.termux/boot"
 cp -f "$SRC/panel_bridge.py" "$DST/"
 [ -f "$SRC/panel_bridge.json" ] && cp -f "$SRC/panel_bridge.json" "$DST/" && chmod 600 "$DST/panel_bridge.json"
 rm -f "$SRC/panel_bridge.json"            # the MQTT password should not stay on shared storage
+[ -f "$SRC/panel_bridge.link.json" ] && mv -f "$SRC/panel_bridge.link.json" "$DST/"   # «show inside the Panel Assistant device»
 cat > "$HOME/.termux/boot/panel_bridge.sh" <<'BOOT'
 #!/data/data/com.termux/files/usr/bin/bash
 # started by Termux:Boot after the panel boots; restarts the bridge if it exits
