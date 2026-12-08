@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 3.3 — 2026-12-08
+- EN: Zigbee network backup now uses zigpy-cli (`zigpy radio --baudrate 115200 ezsp socket://… backup`): newer bellows removed its backup command and the old code saved that message as the "backup". The result is validated as JSON with a network key and set to 0600. The stock-firmware search on the panel also checks GBL/EBL signatures at the start of files and the vendor app APKs. `pyloop_cli` wraps any pipx tool for Python 3.14.
+- RU: Бэкап сети Zigbee теперь делает zigpy-cli (`zigpy radio --baudrate 115200 ezsp socket://… backup`): в новых bellows команду backup убрали, а старый код сохранял это сообщение вместо бэкапа. Результат проверяется (JSON с ключом сети) и получает права 0600. Поиск заводской прошивки на панели проверяет и сигнатуры GBL/EBL в начале файлов, и APK приложений производителя. `pyloop_cli` запускает любую программу из pipx с обходом Python 3.14.
+
 ## 3.2 — 2026-12-06
 - EN: WebView (menu 8 → 7): where and what to download (APKMirror page opened in the browser, variant rules), the newest downloaded WebView file in Downloads is offered automatically; checks the architecture in the file name, the size (rejects ~5 MB Trichrome stubs) and that the version is newer.
 - RU: WebView (меню 8 → 7): где и что скачать (страница APKMirror открывается в браузере, правила выбора варианта); самый свежий скачанный файл WebView из «Загрузок» подставляется сам; проверка архитектуры по имени файла, размера (заготовки Trichrome ~5 МБ отклоняются) и что версия новее.

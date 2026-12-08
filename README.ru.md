@@ -243,7 +243,7 @@ data:
 
 | Пункт меню 6 | Что делает |
 | --- | --- |
-| 5 | **Бэкап прошивки и параметров модуля** → `~/smt156/zigbee-fw/module-<дата>/`: `probe.txt` (версия EmberZNet и полный дамп конфигурации стека), `bellows-info.txt` и `zigbee-network-backup.json` (бэкап сети Zigbee: PAN ID, ключи, счётчики — секретно), заводские `.gbl/.ebl` с панели (`vendor/`), итоговый `module-profile.md` |
+| 5 | **Бэкап прошивки и параметров модуля** → `~/smt156/zigbee-fw/module-<дата>/`: `probe.txt` (версия EmberZNet и полный дамп конфигурации стека), `bellows-info.txt` (роль, канал, PAN ID), `zigbee-network-backup.json` (бэкап сети Zigbee через zigpy-cli: PAN ID, ключи, счётчики — секретно), поиск заводского образа на панели — по имени, по сигнатуре GBL/EBL в начале файлов и внутри APK приложений производителя (`vendor/`), итоговый `module-profile.md` |
 | 6 | Прошивает свой `.gbl`: читает метаданные (тип, скорость), предупреждает о рисках, после записи переключает скорость моста |
 | 7 | Скачивает образ из последнего релиза darkxst/silabs-firmware-builder (по умолчанию для Sonoff ZBDongle-E) и **только сравнивает** его с профилем модуля (`<файл>.compare.md`). Ничего не записывает |
 | 8 | Меняет скорость моста (115200 — заводской NCP и загрузчик; 230400/460800 — RCP) |
@@ -325,7 +325,7 @@ openocd -f interface/cmsis-dap.cfg -f target/efm32s2.cfg -c "init; dump_image ef
 sudo pacman -S --needed android-tools android-udev gptfdisk zstd pv mosquitto curl python-pipx
 yay -S rkdeveloptool-git
 pipx install universal-silabs-flasher       # только для перепрошивки Zigbee-модуля
-pipx install bellows                        # бэкап сети Zigbee (меню 6 → 5), необязательно
+pipx install bellows zigpy-cli              # сведения и бэкап сети Zigbee (меню 6 → 5), необязательно
 chmod +x smt156.sh smt156.ru.sh
 ./smt156.ru.sh                              # меню (русский; ./smt156.sh при русской локали откроет его же)
 ./smt156.ru.sh diag                         # сразу диагностика

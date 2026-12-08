@@ -243,7 +243,7 @@ Flashing goes through the bridge (menu 6 → 2) with `universal-silabs-flasher` 
 
 | Menu 6 item | What it does |
 | --- | --- |
-| 5 | **Back up module firmware and parameters** → `~/smt156/zigbee-fw/module-<date>/`: `probe.txt` (EmberZNet version and full stack configuration dump), `bellows-info.txt` and `zigbee-network-backup.json` (Zigbee network backup: PAN ID, keys, counters — secret), stock `.gbl/.ebl` from the panel (`vendor/`), and the resulting `module-profile.md` |
+| 5 | **Back up module firmware and parameters** → `~/smt156/zigbee-fw/module-<date>/`: `probe.txt` (EmberZNet version and full stack configuration dump), `bellows-info.txt` (role, channel, PAN ID), `zigbee-network-backup.json` (Zigbee network backup via zigpy-cli: PAN ID, keys, counters — secret), a search for the stock image on the panel — by name, by the GBL/EBL signature at the start of files and inside the vendor app APKs (`vendor/`), and the resulting `module-profile.md` |
 | 6 | Flashes your own `.gbl`: reads the metadata (type, speed), warns about risks, switches the bridge speed after writing |
 | 7 | Downloads an image from the latest darkxst/silabs-firmware-builder release (Sonoff ZBDongle-E by default) and **only compares** it with the module profile (`<file>.compare.md`). Writes nothing |
 | 8 | Changes the bridge speed (115200 — stock NCP and bootloader; 230400/460800 — RCP) |
@@ -325,7 +325,7 @@ The safest order: item 5 (backup and profile) → photograph the radio module ma
 sudo pacman -S --needed android-tools android-udev gptfdisk zstd pv mosquitto curl python-pipx
 yay -S rkdeveloptool-git
 pipx install universal-silabs-flasher       # only for reflashing the Zigbee module
-pipx install bellows                        # Zigbee network backup (menu 6 → 5), optional
+pipx install bellows zigpy-cli              # Zigbee network info and backup (menu 6 → 5), optional
 chmod +x smt156.sh smt156.ru.sh
 ./smt156.sh                                 # menu (English; with a Russian locale it opens smt156.ru.sh)
 ./smt156.sh --lang en diag                  # diagnostics right away, forced English

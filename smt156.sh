@@ -20,7 +20,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="3.2"
+VERSION="3.3"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -1764,16 +1764,17 @@ for a in d.get("assets",[]):
 }
 
 # ------------------------------------------- EFR32 module firmware/parameter backup
-bellows_cli() { # bellows_cli <args> — bellows with a Python 3.14 workaround (get_event_loop() without a loop fails there)
-  local bin py; bin=$(command -v bellows) || return 127
+pyloop_cli() { # pyloop_cli <pipx command> <args> — run with a Python 3.14 workaround (get_event_loop() without a loop fails)
+  local bin py; bin=$(command -v "$1") || return 127; shift
   py="$(dirname "$(readlink -f "$bin")")/python"                     # python of the pipx environment
   [[ -x "$py" ]] || py=$(head -1 "$bin" | sed -n 's/^#! *\([^ ]*python[^ ]*\).*/\1/p')
-  [[ -n "$py" && -x "$py" ]] || { bellows "$@"; return; }
+  [[ -n "$py" && -x "$py" ]] || { "$bin" "$@"; return; }
   "$py" -c 'import asyncio, runpy, sys
 asyncio.set_event_loop(asyncio.new_event_loop())   # Python 3.14+: no implicit event loop
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")' "$bin" "$@"
 }
+bellows_cli() { pyloop_cli bellows "$@"; }
 
 bellows_failed() { # bellows_failed <log> — explain common bellows errors
   grep -q 'no current event loop' "$1" && {
@@ -1784,6 +1785,37 @@ bellows_failed() { # bellows_failed <log> — explain common bellows errors
 
 zb_latest_profile() { ls -1dt "$ZB_FW_DIR"/module-* 2>/dev/null | head -1; }
 
+zb_find_vendor_fw() { # zb_find_vendor_fw <report folder> — look for a stock .gbl/.ebl on the panel
+  local d="$1" files f tmp found=0
+  mkdir -p "$ZB_FW_DIR/vendor"
+  echo "  a) by file name"
+  files=$(rsh "find /system /vendor /odm /product /system_ext /data /sdcard -maxdepth 8 -type f \( -iname '*.gbl' -o -iname '*.ebl' -o -iname '*efr32*.s37' -o -iname '*efr32*.hex' -o -iname '*ncp*.hex' -o -iname '*ncp*.bin' \) 2>/dev/null | head -40")
+  echo "  b) by the signature at the start of a file (GBL eb17a603, EBL 0000008c) — up to a minute"
+  files+=$'\n'$(rsh 'for f in $(find /system /vendor /odm /product /system_ext /data/vensi /data/local /sdcard -xdev -type f -size +20k -size -3000k 2>/dev/null); do h=$(head -c 4 "$f" 2>/dev/null | od -An -tx1 | tr -d " \n"); case "$h" in eb17a603|0000008c) echo "$f";; esac; done | head -20')
+  for f in $(sort -u <<<"$files"); do
+    rexec_out "cat '$f'" > "$ZB_FW_DIR/vendor/$(basename "$f")" && { ok "Found and saved: $f"; found=1; }
+  done
+  echo "  c) inside the vendor's app APKs"
+  need unzip "sudo pacman -S unzip" || return
+  tmp=$(mktemp -d)
+  local line pkg apk
+  while read -r line; do
+    apk=${line#package:}; apk=${apk%=*}; pkg=${line##*=}
+    [[ "$pkg" =~ vensi|lmiot|elc|zig|gateway|smart|home|panel ]] || ash pm list packages -3 | grep -qx "package:$pkg" || continue
+    rexec_out "cat '$apk'" > "$tmp/a.apk" 2>/dev/null || continue
+    unzip -l "$tmp/a.apk" 2>/dev/null | awk '{print $NF}' | grep -iE '\.(gbl|ebl|s37)$|(efr32|ncp|zigbee).*\.(bin|hex)$' | while read -r f; do
+      unzip -p "$tmp/a.apk" "$f" > "$ZB_FW_DIR/vendor/${pkg}__$(basename "$f")" && echo "  ${G}found${N} $f in $pkg"
+    done && ls "$ZB_FW_DIR/vendor/${pkg}__"* >/dev/null 2>&1 && found=1
+  done < <(ash pm list packages -f)
+  rm -rf "$tmp"
+  if (( found )); then ok "Images saved to $ZB_FW_DIR/vendor/ — they can be written back (menu 6 → 6)."
+  else
+    warn "No stock module firmware image on the panel (not by name, not by signature, not inside APKs)."
+    echo "  Remaining ways to get the firmware «as is»: an SWD programmer (see module-profile.md)"
+    echo "  or ask the vendor for the .gbl file (ELC / the developer of the lmiot gateway)."
+  fi
+}
+
 zb_fw_backup() { # everything that can be read from the module without opening the panel
   zb_flash_ready || return
   local ip d; ip=$(panel_ip); d="$ZB_FW_DIR/module-$(stamp)"; mkdir -p "$d"
@@ -1793,10 +1825,9 @@ zb_fw_backup() { # everything that can be read from the module without opening t
   universal-silabs-flasher --device "socket://$ip:$ZB_PORT" "${g[@]}" probe 2>&1 \
     | sed 's/\x1b\[[0-9;]*m//g' | tee "$d/probe.txt"
 
-  say "2/4 Zigbee network and identifiers (bellows)"
+  say "2/4 Zigbee network: info (bellows) and network backup (zigpy-cli)"
   if ! have bellows; then
-    echo "  bellows saves a Zigbee network backup (PAN ID, keys, counters) — with it the network can be moved"
-    echo "  to new firmware or into ZHA without re-pairing devices."
+    echo "  bellows shows network info: role, channel, PAN ID, coordinator EUI64."
     yes_no "Install bellows with pipx (separate environment, no sudo)?" && { have pipx || sudo pacman -S --needed python-pipx; pipx install bellows; hash -r; }
   fi
   if have bellows; then
@@ -1804,22 +1835,28 @@ zb_fw_backup() { # everything that can be read from the module without opening t
     bellows_cli --help 2>&1 | grep -q -- '--flow-control' && bo+=(--flow-control software)
     if bellows_cli "${bo[@]}" info > "$d/bellows-info.txt" 2>&1; then ok "bellows info → bellows-info.txt"
     else warn "bellows info: see bellows-info.txt"; bellows_failed "$d/bellows-info.txt"; fi
-    if bellows_cli --help 2>&1 | grep -qE '^\s+backup'; then
-      bellows_cli "${bo[@]}" backup > "$d/zigbee-network-backup.json" 2>"$d/bellows-backup.err" \
-        && [[ -s "$d/zigbee-network-backup.json" ]] && ok "Zigbee network backup → zigbee-network-backup.json (secret: network keys!)" \
-        || { warn "Network backup failed (maybe no network is formed on the module) — see bellows-backup.err"; bellows_failed "$d/bellows-backup.err"; }
-      [[ -s "$d/zigbee-network-backup.json" ]] || rm -f "$d/zigbee-network-backup.json"
-      [[ -s "$d/bellows-backup.err" ]] || rm -f "$d/bellows-backup.err"
-    fi
-  else warn "bellows is not installed — skipping the network backup."; fi
+  else warn "bellows is not installed — skipping the network info."; fi
 
-  say "3/4 Stock firmware images on the panel"
-  local files f
-  files=$(rsh "find /system /vendor /odm /product /system_ext /data -maxdepth 6 -type f \( -iname '*.gbl' -o -iname '*.ebl' -o -iname '*efr32*.s37' -o -iname '*ncp*.hex' \) 2>/dev/null | head -40")
-  if [[ -n "$files" ]]; then
-    mkdir -p "$ZB_FW_DIR/vendor"
-    for f in $files; do rexec_out "cat '$f'" > "$ZB_FW_DIR/vendor/$(basename "$f")" && ok "Saved: $f"; done
-  else warn "No ready module firmware image on the panel."; fi
+  # network backup: newer bellows removed the backup command — zigpy-cli does it
+  if ! have zigpy; then
+    echo "  The Zigbee network backup (PAN ID, keys, counters) is made by zigpy-cli — with it the network moves to ZHA"
+    echo "  or to new firmware without re-pairing devices."
+    yes_no "Install zigpy-cli with pipx (separate environment, no sudo)?" && { have pipx || sudo pacman -S --needed python-pipx; pipx install zigpy-cli; hash -r; }
+  fi
+  if have zigpy; then
+    local zo=(radio --baudrate 115200) nb="$d/zigbee-network-backup.json"
+    pyloop_cli zigpy radio --help 2>&1 | grep -q -- '--flow-control' && zo+=(--flow-control software)
+    pyloop_cli zigpy "${zo[@]}" ezsp "socket://$ip:$ZB_PORT" backup "$nb" > "$d/zigpy-backup.log" 2>&1
+    if python3 -I -c 'import json,sys; j=json.load(open(sys.argv[1])); sys.exit(0 if "network_key" in j else 1)' "$nb" 2>/dev/null; then
+      chmod 600 "$nb"; ok "Zigbee network backup → zigbee-network-backup.json (secret: the network key! do not send it to anyone)"
+      rm -f "$d/zigpy-backup.log"
+    else
+      rm -f "$nb"; warn "Network backup failed — see zigpy-backup.log"; bellows_failed "$d/zigpy-backup.log"
+    fi
+  else warn "zigpy-cli is not installed — network backup skipped."; fi
+
+  say "3/4 Stock module firmware image on the panel: by name, by GBL/EBL signature and inside APKs"
+  zb_find_vendor_fw "$d"
 
   say "4/4 Module profile"
   local ver ctune txp eui

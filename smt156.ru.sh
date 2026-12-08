@@ -20,7 +20,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="3.2"
+VERSION="3.3"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- язык интерфейса: --lang ru|en, SMT156_LANG или локаль системы ($LANG)
 THIS_LANG=ru
@@ -1764,16 +1764,17 @@ for a in d.get("assets",[]):
 }
 
 # ------------------------------------------- бэкап прошивки/параметров модуля EFR32
-bellows_cli() { # bellows_cli <аргументы> — bellows с обходом Python 3.14 (там get_event_loop() без цикла — ошибка)
-  local bin py; bin=$(command -v bellows) || return 127
+pyloop_cli() { # pyloop_cli <команда pipx> <аргументы> — запуск с обходом Python 3.14 (get_event_loop() без цикла — ошибка)
+  local bin py; bin=$(command -v "$1") || return 127; shift
   py="$(dirname "$(readlink -f "$bin")")/python"                     # python окружения pipx
   [[ -x "$py" ]] || py=$(head -1 "$bin" | sed -n 's/^#! *\([^ ]*python[^ ]*\).*/\1/p')
-  [[ -n "$py" && -x "$py" ]] || { bellows "$@"; return; }
+  [[ -n "$py" && -x "$py" ]] || { "$bin" "$@"; return; }
   "$py" -c 'import asyncio, runpy, sys
 asyncio.set_event_loop(asyncio.new_event_loop())   # Python 3.14+: цикл не создаётся сам
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")' "$bin" "$@"
 }
+bellows_cli() { pyloop_cli bellows "$@"; }
 
 bellows_failed() { # bellows_failed <лог> — объяснить типичные ошибки bellows
   grep -q 'no current event loop' "$1" && {
@@ -1784,6 +1785,37 @@ bellows_failed() { # bellows_failed <лог> — объяснить типичн
 
 zb_latest_profile() { ls -1dt "$ZB_FW_DIR"/module-* 2>/dev/null | head -1; }
 
+zb_find_vendor_fw() { # zb_find_vendor_fw <папка отчёта> — искать заводской .gbl/.ebl на панели
+  local d="$1" files f tmp found=0
+  mkdir -p "$ZB_FW_DIR/vendor"
+  echo "  а) по имени файла"
+  files=$(rsh "find /system /vendor /odm /product /system_ext /data /sdcard -maxdepth 8 -type f \( -iname '*.gbl' -o -iname '*.ebl' -o -iname '*efr32*.s37' -o -iname '*efr32*.hex' -o -iname '*ncp*.hex' -o -iname '*ncp*.bin' \) 2>/dev/null | head -40")
+  echo "  б) по сигнатуре в начале файла (GBL eb17a603, EBL 0000008c) — до минуты"
+  files+=$'\n'$(rsh 'for f in $(find /system /vendor /odm /product /system_ext /data/vensi /data/local /sdcard -xdev -type f -size +20k -size -3000k 2>/dev/null); do h=$(head -c 4 "$f" 2>/dev/null | od -An -tx1 | tr -d " \n"); case "$h" in eb17a603|0000008c) echo "$f";; esac; done | head -20')
+  for f in $(sort -u <<<"$files"); do
+    rexec_out "cat '$f'" > "$ZB_FW_DIR/vendor/$(basename "$f")" && { ok "Найден и сохранён: $f"; found=1; }
+  done
+  echo "  в) внутри APK приложений производителя"
+  need unzip "sudo pacman -S unzip" || return
+  tmp=$(mktemp -d)
+  local line pkg apk
+  while read -r line; do
+    apk=${line#package:}; apk=${apk%=*}; pkg=${line##*=}
+    [[ "$pkg" =~ vensi|lmiot|elc|zig|gateway|smart|home|panel ]] || ash pm list packages -3 | grep -qx "package:$pkg" || continue
+    rexec_out "cat '$apk'" > "$tmp/a.apk" 2>/dev/null || continue
+    unzip -l "$tmp/a.apk" 2>/dev/null | awk '{print $NF}' | grep -iE '\.(gbl|ebl|s37)$|(efr32|ncp|zigbee).*\.(bin|hex)$' | while read -r f; do
+      unzip -p "$tmp/a.apk" "$f" > "$ZB_FW_DIR/vendor/${pkg}__$(basename "$f")" && echo "  ${G}найден${N} $f в $pkg"
+    done && ls "$ZB_FW_DIR/vendor/${pkg}__"* >/dev/null 2>&1 && found=1
+  done < <(ash pm list packages -f)
+  rm -rf "$tmp"
+  if (( found )); then ok "Образы сохранены в $ZB_FW_DIR/vendor/ — их можно записать обратно (меню 6 → 6)."
+  else
+    warn "Заводского образа прошивки модуля на панели нет (ни по имени, ни по сигнатуре, ни внутри APK)."
+    echo "  Оставшиеся способы получить прошивку «как есть»: SWD-программатор (см. module-profile.md)"
+    echo "  или запросить файл .gbl у производителя (ELC / разработчик шлюза lmiot)."
+  fi
+}
+
 zb_fw_backup() { # всё, что можно снять с модуля без вскрытия панели
   zb_flash_ready || return
   local ip d; ip=$(panel_ip); d="$ZB_FW_DIR/module-$(stamp)"; mkdir -p "$d"
@@ -1793,10 +1825,9 @@ zb_fw_backup() { # всё, что можно снять с модуля без �
   universal-silabs-flasher --device "socket://$ip:$ZB_PORT" "${g[@]}" probe 2>&1 \
     | sed 's/\x1b\[[0-9;]*m//g' | tee "$d/probe.txt"
 
-  say "2/4 Сеть Zigbee и идентификаторы (bellows)"
+  say "2/4 Сеть Zigbee: сведения (bellows) и бэкап сети (zigpy-cli)"
   if ! have bellows; then
-    echo "  bellows сохраняет бэкап сети Zigbee (PAN ID, ключи, счётчики) — с ним сеть можно перенести"
-    echo "  на новую прошивку или в ZHA без повторного сопряжения устройств."
+    echo "  bellows показывает сведения о сети: роль, канал, PAN ID, EUI64 координатора."
     yes_no "Установить bellows через pipx (отдельное окружение, без sudo)?" && { have pipx || sudo pacman -S --needed python-pipx; pipx install bellows; hash -r; }
   fi
   if have bellows; then
@@ -1804,22 +1835,28 @@ zb_fw_backup() { # всё, что можно снять с модуля без �
     bellows_cli --help 2>&1 | grep -q -- '--flow-control' && bo+=(--flow-control software)
     if bellows_cli "${bo[@]}" info > "$d/bellows-info.txt" 2>&1; then ok "bellows info → bellows-info.txt"
     else warn "bellows info: см. bellows-info.txt"; bellows_failed "$d/bellows-info.txt"; fi
-    if bellows_cli --help 2>&1 | grep -qE '^\s+backup'; then
-      bellows_cli "${bo[@]}" backup > "$d/zigbee-network-backup.json" 2>"$d/bellows-backup.err" \
-        && [[ -s "$d/zigbee-network-backup.json" ]] && ok "Бэкап сети Zigbee → zigbee-network-backup.json (секретно: ключи сети!)" \
-        || { warn "Бэкап сети не получился (возможно, сеть на модуле не создана) — см. bellows-backup.err"; bellows_failed "$d/bellows-backup.err"; }
-      [[ -s "$d/zigbee-network-backup.json" ]] || rm -f "$d/zigbee-network-backup.json"
-      [[ -s "$d/bellows-backup.err" ]] || rm -f "$d/bellows-backup.err"
-    fi
-  else warn "bellows не установлен — пропускаю бэкап сети."; fi
+  else warn "bellows не установлен — пропускаю сведения о сети."; fi
 
-  say "3/4 Заводские образы прошивки на панели"
-  local files f
-  files=$(rsh "find /system /vendor /odm /product /system_ext /data -maxdepth 6 -type f \( -iname '*.gbl' -o -iname '*.ebl' -o -iname '*efr32*.s37' -o -iname '*ncp*.hex' \) 2>/dev/null | head -40")
-  if [[ -n "$files" ]]; then
-    mkdir -p "$ZB_FW_DIR/vendor"
-    for f in $files; do rexec_out "cat '$f'" > "$ZB_FW_DIR/vendor/$(basename "$f")" && ok "Сохранён: $f"; done
-  else warn "Готового образа прошивки модуля на панели нет."; fi
+  # бэкап сети: в новых bellows команда backup удалена — её делает zigpy-cli
+  if ! have zigpy; then
+    echo "  Бэкап сети Zigbee (PAN ID, ключи, счётчики) делает zigpy-cli — с ним сеть переносится в ZHA"
+    echo "  или на новую прошивку без повторного сопряжения устройств."
+    yes_no "Установить zigpy-cli через pipx (отдельное окружение, без sudo)?" && { have pipx || sudo pacman -S --needed python-pipx; pipx install zigpy-cli; hash -r; }
+  fi
+  if have zigpy; then
+    local zo=(radio --baudrate 115200) nb="$d/zigbee-network-backup.json"
+    pyloop_cli zigpy radio --help 2>&1 | grep -q -- '--flow-control' && zo+=(--flow-control software)
+    pyloop_cli zigpy "${zo[@]}" ezsp "socket://$ip:$ZB_PORT" backup "$nb" > "$d/zigpy-backup.log" 2>&1
+    if python3 -I -c 'import json,sys; j=json.load(open(sys.argv[1])); sys.exit(0 if "network_key" in j else 1)' "$nb" 2>/dev/null; then
+      chmod 600 "$nb"; ok "Бэкап сети Zigbee → zigbee-network-backup.json (секретно: ключ сети! никому не отправляйте)"
+      rm -f "$d/zigpy-backup.log"
+    else
+      rm -f "$nb"; warn "Бэкап сети не получился — см. zigpy-backup.log"; bellows_failed "$d/zigpy-backup.log"
+    fi
+  else warn "zigpy-cli не установлен — бэкап сети пропущен."; fi
+
+  say "3/4 Заводской образ прошивки модуля на панели: по имени, по сигнатуре GBL/EBL и внутри APK"
+  zb_find_vendor_fw "$d"
 
   say "4/4 Профиль модуля"
   local ver ctune txp eui
