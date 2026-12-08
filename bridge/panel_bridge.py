@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/python
-# panel_bridge.py v3.4 — MQTT bridge for the ELC SMT156 (rk3566_t), runs in Termux on the panel.
+# panel_bridge.py v3.5 — MQTT bridge for the ELC SMT156 (rk3566_t), runs in Termux on the panel.
 # Based on the vendor documentation (android13 Smart Home Interface Call):
 #   /dev/gpio_control: GPIO0 = IO-1, GPIO1 = IO-2, GPIO2 = relay 2 (IN2), GPIO3 = relay 1 (IN1)
 #   ioctl: write 0x40000000|value, read 0x80000000, argument — pointer to int gpio
@@ -220,6 +220,8 @@ def publish_outputs(client):
 
 
 def on_connect(client, userdata, flags, reason_code, properties):
+    print(f"mqtt: connected ({reason_code})", flush=True)
+    io_last.clear()                  # republish IO states (they were «Unknown» after a start)
     client.publish(AVAIL, "online", retain=True)
     discovery(client)
     for n in OUTPUTS:
@@ -241,14 +243,16 @@ def on_message(client, userdata, msg):
             publish_outputs(client)
 
 
+io_last = {}                     # last published IO state; cleared on (re)connect
+
+
 def io_loop(client):
-    last = {}
     while True:
         for n, g in IO_LINES.items():
             v = "ON" if gpio_get(g) else "OFF"
-            if last.get(n) != v:
+            if io_last.get(n) != v and client.is_connected():   # a publish while offline is lost
                 client.publish(f"{BASE}/io{n}", v, retain=True)
-                last[n] = v
+                io_last[n] = v
         time.sleep(POLL)
 
 
@@ -286,7 +290,7 @@ def _input_loop(client):
                     client.publish(f"{BASE}/humidity", climate_value(value), retain=True)
 
 
-VERSION = "3.4"
+VERSION = "3.5"
 
 
 def main():

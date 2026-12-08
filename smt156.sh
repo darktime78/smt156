@@ -20,7 +20,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="3.5"
+VERSION="3.6"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -1995,10 +1995,19 @@ menu_readme() {
 # =============================================================================
 TERMUX_HOME=/data/data/com.termux/files/home
 
-bridge_src() { # find the bridge files next to the script
-  local d
+BRIDGE_MIN="3.5"     # the bridge version this script version expects
+
+bridge_src() { # find the bridge files next to the script and check their version
+  local d v
   for d in "$SCRIPT_DIR/bridge" "$SCRIPT_DIR" "$WORKDIR/bridge"; do
-    [[ -f "$d/panel_bridge.py" && -f "$d/install-termux.sh" ]] && { echo "$d"; return 0; }
+    [[ -f "$d/panel_bridge.py" && -f "$d/install-termux.sh" ]] || continue
+    v=$(grep -m1 -oE '^VERSION = "[0-9.]+' "$d/panel_bridge.py" | grep -oE '[0-9.]+$')
+    if [[ -z "$v" ]] || ! ver_ge "$v" "$BRIDGE_MIN"; then
+      warn "$d has an old bridge version (${v:-before 3.2}), $BRIDGE_MIN is needed — update the whole repository (git pull or a new archive)," >&2
+      warn "otherwise the bridge will not understand the new settings (Panel Assistant device, RGB light)." >&2
+      yes_no "Continue with the old version anyway?" >&2 || return 1
+    fi
+    echo "$d"; return 0
   done
   return 1
 }
@@ -2148,6 +2157,7 @@ bridge_status() {
   echo "Process: $(ash 'ps -A -o PID,ARGS' | grep '[p]anel_bridge.py' | sed 's/^ *//' | head -2 | tr '\n' ';')"
   echo "Autostart: $(rsh "ls $TERMUX_HOME/.termux/boot/panel_bridge.sh 2>/dev/null" | grep -q boot && echo yes || echo no)"
   echo "Version on the panel: $(rsh "grep -m1 -o '^VERSION = \"[0-9.]*' $TERMUX_HOME/panel_bridge/panel_bridge.py 2>/dev/null" | grep -o '[0-9.]*$' || echo 'older than 3.2')"
+  echo "Extra settings (panel_bridge.link.json): $(rsh "cat $TERMUX_HOME/panel_bridge/panel_bridge.link.json 2>/dev/null" || true)"
   echo "Log since the last start:"
   rsh "f=$TERMUX_HOME/panel_bridge/panel_bridge.log; n=\$(grep -n '^=====' \$f 2>/dev/null | tail -1 | cut -d: -f1); tail -n +\${n:-1} \$f 2>/dev/null | tail -n 25" | sed 's/^/    /'
 }

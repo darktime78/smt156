@@ -20,7 +20,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="3.5"
+VERSION="3.6"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- язык интерфейса: --lang ru|en, SMT156_LANG или локаль системы ($LANG)
 THIS_LANG=ru
@@ -1995,10 +1995,19 @@ menu_readme() {
 # =============================================================================
 TERMUX_HOME=/data/data/com.termux/files/home
 
-bridge_src() { # найти файлы моста рядом со скриптом
-  local d
+BRIDGE_MIN="3.5"     # версия моста, которую ждёт эта версия скрипта
+
+bridge_src() { # найти файлы моста рядом со скриптом и проверить их версию
+  local d v
   for d in "$SCRIPT_DIR/bridge" "$SCRIPT_DIR" "$WORKDIR/bridge"; do
-    [[ -f "$d/panel_bridge.py" && -f "$d/install-termux.sh" ]] && { echo "$d"; return 0; }
+    [[ -f "$d/panel_bridge.py" && -f "$d/install-termux.sh" ]] || continue
+    v=$(grep -m1 -oE '^VERSION = "[0-9.]+' "$d/panel_bridge.py" | grep -oE '[0-9.]+$')
+    if [[ -z "$v" ]] || ! ver_ge "$v" "$BRIDGE_MIN"; then
+      warn "В $d старая версия моста (${v:-до 3.2}), нужна $BRIDGE_MIN — обновите репозиторий целиком (git pull или новый архив)," >&2
+      warn "иначе новые настройки (устройство Panel Assistant, RGB-подсветка) мост не поймёт." >&2
+      yes_no "Всё равно продолжить со старой версией?" >&2 || return 1
+    fi
+    echo "$d"; return 0
   done
   return 1
 }
@@ -2148,6 +2157,7 @@ bridge_status() {
   echo "Процесс: $(ash 'ps -A -o PID,ARGS' | grep '[p]anel_bridge.py' | sed 's/^ *//' | head -2 | tr '\n' ';')"
   echo "Автозапуск: $(rsh "ls $TERMUX_HOME/.termux/boot/panel_bridge.sh 2>/dev/null" | grep -q boot && echo есть || echo нет)"
   echo "Версия на панели: $(rsh "grep -m1 -o '^VERSION = \"[0-9.]*' $TERMUX_HOME/panel_bridge/panel_bridge.py 2>/dev/null" | grep -o '[0-9.]*$' || echo 'старше 3.2')"
+  echo "Доп. настройки (panel_bridge.link.json): $(rsh "cat $TERMUX_HOME/panel_bridge/panel_bridge.link.json 2>/dev/null" || true)"
   echo "Лог после последнего запуска:"
   rsh "f=$TERMUX_HOME/panel_bridge/panel_bridge.log; n=\$(grep -n '^=====' \$f 2>/dev/null | tail -1 | cut -d: -f1); tail -n +\${n:-1} \$f 2>/dev/null | tail -n 25" | sed 's/^/    /'
 }

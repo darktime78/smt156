@@ -929,3 +929,9 @@ echo "RGB-подсветку мост может включать любым ц�
 echo "  Panel Assistant умеет только вкл/выкл — его сущность подсветки тогда лучше отключить в HA."	echo "  Panel Assistant can only turn it on/off — then better disable its light entity in HA."
 yes_no "Управлять цветом и яркостью подсветки через мост?" && led=true	yes_no "Control the light's colour and brightness through the bridge?" && led=true
 echo "  5) Обновить мост / устройство Panel Assistant / RGB-подсветка (настройки MQTT сохраняются)"	echo "  5) Update the bridge / Panel Assistant device / RGB light (MQTT settings are kept)"
+BRIDGE_MIN="3.5"     # версия моста, которую ждёт эта версия скрипта	BRIDGE_MIN="3.5"     # the bridge version this script version expects
+bridge_src() { # найти файлы моста рядом со скриптом и проверить их версию	bridge_src() { # find the bridge files next to the script and check their version
+warn "В $d старая версия моста (${v:-до 3.2}), нужна $BRIDGE_MIN — обновите репозиторий целиком (git pull или новый архив)," >&2	warn "$d has an old bridge version (${v:-before 3.2}), $BRIDGE_MIN is needed — update the whole repository (git pull or a new archive)," >&2
+warn "иначе новые настройки (устройство Panel Assistant, RGB-подсветка) мост не поймёт." >&2	warn "otherwise the bridge will not understand the new settings (Panel Assistant device, RGB light)." >&2
+yes_no "Всё равно продолжить со старой версией?" >&2 || return 1	yes_no "Continue with the old version anyway?" >&2 || return 1
+echo "Доп. настройки (panel_bridge.link.json): $(rsh "cat $TERMUX_HOME/panel_bridge/panel_bridge.link.json 2>/dev/null" || true)"	echo "Extra settings (panel_bridge.link.json): $(rsh "cat $TERMUX_HOME/panel_bridge/panel_bridge.link.json 2>/dev/null" || true)"
