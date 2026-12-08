@@ -1,8 +1,9 @@
 #!/data/data/com.termux/files/usr/bin/python
-# panel_bridge.py v3.3 — MQTT bridge for the ELC SMT156 (rk3566_t), runs in Termux on the panel.
+# panel_bridge.py v3.4 — MQTT bridge for the ELC SMT156 (rk3566_t), runs in Termux on the panel.
 # Based on the vendor documentation (android13 Smart Home Interface Call):
 #   /dev/gpio_control: GPIO0 = IO-1, GPIO1 = IO-2, GPIO2 = relay 2 (IN2), GPIO3 = relay 1 (IN1)
 #   ioctl: write 0x40000000|value, read 0x80000000, argument — pointer to int gpio
+#   RGB light: /dev/ledjni, ioctl(fd, 0xA1 red | 0xA2 green | 0xA3 blue, 0..15), ioctl(fd, 0x99, 0) — off
 #   IR receiver: input «fdd70030.pwm»; climate: input «sun-ths» (ABS_THROTTLE) and «sun-hum» (axis 0x1d)
 import fcntl, json, os, select, struct, threading, time
 import paho.mqtt.client as mqtt
@@ -21,6 +22,7 @@ ENABLE_IR = True
 ENABLE_CLIMATE = False       # True only if Panel Assistant does not provide temperature/humidity
 TEMP_OFFSET = 0.0            # correction for case self-heating, °C
 POLL = 1.0                   # IO input polling, seconds
+ENABLE_LED = False           # RGB light: colour and brightness (turn off Panel Assistant's light entity then)
 LINK_TO_PANEL = False        # True: entities appear inside the Panel Assistant device (matched by MAC)
 MACS = []                    # panel MAC addresses for that; empty — read from /sys/class/net
 # -----------------------------------------------------------------------------
@@ -138,11 +140,78 @@ def discovery(client):
     if ENABLE_IR:
         pub("sensor", "ir", {"name": "IR kod", "state_topic": f"{BASE}/ir",
                              "value_template": "{{ value_json.code }}", "icon": "mdi:remote"})
+    if ENABLE_LED and led_fd is not None:
+        pub("light", "led", {"name": "Podsvetka", "schema": "json", "command_topic": f"{BASE}/led/set",
+                             "state_topic": f"{BASE}/led", "brightness": True, "brightness_scale": 255,
+                             "supported_color_modes": ["rgb"], "icon": "mdi:led-strip-variant"})
     if ENABLE_CLIMATE:
         for k, unit in (("temperature", "°C"), ("humidity", "%")):
             pub("sensor", k, {"name": k.capitalize(), "state_topic": f"{BASE}/{k}",
                               "unit_of_measurement": unit, "device_class": k,
                               "state_class": "measurement"})
+
+
+# ---- RGB light: /dev/ledjni, ioctl(fd, 0xA1/0xA2/0xA3, level 0..15), 0x99 — off (vendor smt-demo)
+LED_DEV = "/dev/ledjni"
+LED_RED, LED_GREEN, LED_BLUE, LED_OFF = 0xA1, 0xA2, 0xA3, 0x99
+LED_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "led_state.json")
+led_state = {"state": "OFF", "brightness": 255, "color": {"r": 255, "g": 255, "b": 255}}
+led_fd = None
+
+
+def led_open():
+    global led_fd, led_state
+    try:
+        led_fd = os.open(LED_DEV, os.O_RDONLY | os.O_NOCTTY)
+    except OSError as e:
+        print(f"led: cannot open {LED_DEV}: {e}")
+        return False
+    try:
+        with open(LED_STATE_FILE) as f:
+            led_state.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    led_apply()
+    return True
+
+
+def led_levels():
+    """0..255 colour × brightness → the panel's 16 steps per channel."""
+    k = led_state["brightness"] / 255
+    c = led_state["color"]
+    return tuple(min(15, round(c[x] * k * 15 / 255)) for x in ("r", "g", "b"))
+
+
+def led_apply():
+    if led_fd is None:
+        return
+    with gpio_lock:
+        levels = led_levels()
+        if led_state["state"] != "ON" or not any(levels):
+            fcntl.ioctl(led_fd, LED_OFF, 0)
+        else:
+            for cmd, v in zip((LED_RED, LED_GREEN, LED_BLUE), levels):
+                fcntl.ioctl(led_fd, cmd, v)
+    try:
+        with open(LED_STATE_FILE, "w") as f:
+            json.dump(led_state, f)
+    except OSError:
+        pass
+
+
+def led_command(client, payload):
+    try:
+        cmd = json.loads(payload)
+    except ValueError:
+        cmd = {"state": payload.strip().upper()}
+    if "state" in cmd:
+        led_state["state"] = "ON" if str(cmd["state"]).upper() == "ON" else "OFF"
+    if "brightness" in cmd:
+        led_state["brightness"] = max(1, min(255, int(cmd["brightness"])))
+    if isinstance(cmd.get("color"), dict):
+        led_state["color"] = {x: max(0, min(255, int(cmd["color"].get(x, 0)))) for x in ("r", "g", "b")}
+    led_apply()
+    client.publish(f"{BASE}/led", json.dumps(dict(led_state, color_mode="rgb")), retain=True)
 
 
 def publish_outputs(client):
@@ -156,9 +225,15 @@ def on_connect(client, userdata, flags, reason_code, properties):
     for n in OUTPUTS:
         client.subscribe(f"{BASE}/{key(n)}/set")
     publish_outputs(client)
+    if ENABLE_LED and led_fd is not None:
+        client.subscribe(f"{BASE}/led/set")
+        client.publish(f"{BASE}/led", json.dumps(dict(led_state, color_mode="rgb")), retain=True)
 
 
 def on_message(client, userdata, msg):
+    if msg.topic == f"{BASE}/led/set":
+        led_command(client, msg.payload.decode(errors="replace"))
+        return
     for n, g in OUTPUTS.items():
         if msg.topic == f"{BASE}/{key(n)}/set":
             gpio_set(g, msg.payload.decode().upper() == "ON")
@@ -211,7 +286,7 @@ def _input_loop(client):
                     client.publish(f"{BASE}/humidity", climate_value(value), retain=True)
 
 
-VERSION = "3.3"
+VERSION = "3.4"
 
 
 def main():
@@ -222,6 +297,8 @@ def main():
     client.on_connect = on_connect
     client.on_message = on_message
     client.reconnect_delay_set(min_delay=2, max_delay=60)
+    if ENABLE_LED and led_open():
+        print(f"led: {LED_DEV} ready, state {led_state['state']} {led_state['color']} {led_state['brightness']}")
     client.connect_async(BROKER, PORT, keepalive=30)   # retries until the broker is reachable (e.g. after boot)
     threading.Thread(target=input_loop, args=(client,), daemon=True).start()
     if IO_MODE == "input" and IO_LINES:

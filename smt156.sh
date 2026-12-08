@@ -20,7 +20,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="3.4"
+VERSION="3.5"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -2021,15 +2021,18 @@ bridge_input_access() { # open /dev/input/eventN for IR/climate (until reboot, n
   fi
 }
 
-bridge_link_json() { # bridge_link_json <file> — show the relays inside the Panel Assistant device?
-  local out="$1" link=false macs m
+bridge_link_json() { # bridge_link_json <file> — extra bridge settings: Panel Assistant device, RGB light
+  local out="$1" link=false led=false macs m
   if ash pm list packages | grep -qiE "$PA_PATTERN"; then
     echo "Relays, IO and IR can be shown inside the Panel Assistant device instead of a separate MQTT device."
     echo "  Home Assistant merges devices with the same MAC address — the bridge will report the panel's MAC."
     yes_no "Show them in the Panel Assistant device?" && link=true
   fi
   for m in eth0 wlan0; do macs+=" $(ash cat /sys/class/net/$m/address 2>/dev/null | tr -d '\r' | grep -iE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$')"; done
-  python3 -I -c 'import json,sys; json.dump({"LINK_TO_PANEL": sys.argv[2] == "true", "MACS": sys.argv[3].split()}, open(sys.argv[1], "w"))' "$out" "$link" "$macs"
+  echo "The bridge can light the RGB light in any colour and brightness (16 steps per channel)."
+  echo "  Panel Assistant can only turn it on/off — then better disable its light entity in HA."
+  yes_no "Control the light's colour and brightness through the bridge?" && led=true
+  python3 -I -c 'import json,sys; json.dump({"LINK_TO_PANEL": sys.argv[2] == "true", "MACS": sys.argv[3].split(), "ENABLE_LED": sys.argv[4] == "true"}, open(sys.argv[1], "w"))' "$out" "$link" "$macs" "$led"
   [[ "$link" == true ]] && echo "  Panel MAC: ${macs# } (if empty — the bridge reads them itself)"
   [[ "$link" == true ]] && echo "  If there used to be a separate «SMT156 …» device in MQTT, delete it once it is empty after the move."
 }
@@ -2168,7 +2171,7 @@ menu_bridge() {
   echo "  2) Status and log"
   echo "  3) Open access to the IR receiver and climate sensor (after every reboot, needs root)"
   echo "  4) Remove"
-  echo "  5) Update the bridge / show in the Panel Assistant device or separately (MQTT settings are kept)"
+  echo "  5) Update the bridge / Panel Assistant device / RGB light (MQTT settings are kept)"
   echo "  0) Back"
   case "$(ask "Choice" 1)" in
     1) bridge_install ;;

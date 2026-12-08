@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 3.5 — 2026-12-08
+- EN: panel_bridge 3.4: ENABLE_LED — RGB light entity with colour and brightness via /dev/ledjni (vendor ioctls 0xA1/0xA2/0xA3 with 0..15 per channel, 0x99 off), state saved and restored. Menu 7 → 1 / 7 → 5 asks. README: RGB light, BLE proxy options for controlling BLE lights.
+- RU: panel_bridge 3.4: ENABLE_LED — сущность RGB-подсветки с цветом и яркостью через /dev/ledjni (ioctl производителя 0xA1/0xA2/0xA3, 0..15 на канал, 0x99 — выкл.), состояние сохраняется и восстанавливается. Меню 7 → 1 / 7 → 5 спрашивает. README: RGB-подсветка, варианты BLE-прокси для управления BLE-светом.
+
 ## 3.4 — 2026-12-08
 - EN: panel_bridge 3.3: LINK_TO_PANEL / MACS — MQTT discovery uses the panel's MAC addresses as device `connections` (no name/model, new identifier `<node>_panel`), so Home Assistant shows relays, IO and IR inside the Panel Assistant device, which registers the same MACs. Optional `panel_bridge.link.json` overlay; menu 7 → 1 and 7 → 5 ask and push it.
 - RU: panel_bridge 3.3: LINK_TO_PANEL / MACS — в MQTT discovery мост передаёт MAC-адреса панели как `connections` устройства (без имени и модели, новый идентификатор `<node>_panel`), и Home Assistant показывает реле, IO и ИК внутри устройства Panel Assistant, которое регистрирует те же MAC. Дополнительный файл `panel_bridge.link.json`; меню 7 → 1 и 7 → 5 спрашивают и копируют его.
