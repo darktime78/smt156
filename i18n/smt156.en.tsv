@@ -935,3 +935,6 @@ warn "В $d старая версия моста (${v:-до 3.2}), нужна $B
 warn "иначе новые настройки (устройство Panel Assistant, RGB-подсветка) мост не поймёт." >&2	warn "otherwise the bridge will not understand the new settings (Panel Assistant device, RGB light)." >&2
 yes_no "Всё равно продолжить со старой версией?" >&2 || return 1	yes_no "Continue with the old version anyway?" >&2 || return 1
 echo "Доп. настройки (panel_bridge.link.json): $(rsh "cat $TERMUX_HOME/panel_bridge/panel_bridge.link.json 2>/dev/null" || true)"	echo "Extra settings (panel_bridge.link.json): $(rsh "cat $TERMUX_HOME/panel_bridge/panel_bridge.link.json 2>/dev/null" || true)"
+bridge_link_json() { # bridge_link_json <файл> — показывать реле внутри устройства Panel Assistant?	bridge_link_json() { # bridge_link_json <file> — show the relays inside the Panel Assistant device?
+warn "иначе новые настройки (устройство Panel Assistant) мост не поймёт." >&2	warn "otherwise the bridge will not understand the new settings (Panel Assistant device)." >&2
+BRIDGE_MIN="3.6"     # версия моста, которую ждёт эта версия скрипта	BRIDGE_MIN="3.6"     # the bridge version this script version expects

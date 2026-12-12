@@ -1,5 +1,9 @@
 # Changelog / История изменений
 
+## 3.7 — 2026-12-12
+- EN: RGB light control removed from panel_bridge (3.6) and the script: Panel Assistant already drives /dev/ledjni with colour and brightness (its SMT156 profile, «LED» light entity), so two apps would fight over the light. Bridge 3.6 deletes the old «Podsvetka» entity and never opens /dev/ledjni; ENABLE_LED in old configs is ignored.
+- RU: Управление RGB-подсветкой убрано из panel_bridge (3.6) и скрипта: Panel Assistant уже управляет /dev/ledjni с цветом и яркостью (профиль SMT156, сущность-светильник «LED»), и два приложения спорили бы за подсветку. Мост 3.6 удаляет старую сущность «Podsvetka» и не открывает /dev/ledjni; ENABLE_LED в старых настройках игнорируется.
+
 ## 3.6 — 2026-12-08
 - EN: panel_bridge 3.5: IO-1/IO-2 were «Unknown» after a start (states published before the MQTT connection were lost) — IO states are republished on every (re)connect. Script: warns when bridge/panel_bridge.py next to it is older than the script expects (the usual reason why device linking and the RGB light did not appear); 7 → 2 shows the extra settings.
 - RU: panel_bridge 3.5: IO-1/IO-2 были «Unknown» после запуска (состояния, отправленные до подключения к MQTT, терялись) — теперь они отправляются при каждом (пере)подключении. Скрипт предупреждает, если bridge/panel_bridge.py рядом с ним старее, чем нужно (обычная причина, почему не появились объединение с устройством и RGB-подсветка); 7 → 2 показывает доп. настройки.
