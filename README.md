@@ -13,6 +13,8 @@ Sources: vendor documentation (`android13-Smart Home Interface Call.pdf`, the `s
 | `smt156.sh` | Service script, English version — generated from `smt156.ru.sh` |
 | `smt156.ru.sh` | The same script in Russian (source of truth) |
 | `tools/rkunpack.py` | Rockchip firmware unpacker (the same one embedded in the script) |
+| `tools/ha-config.sh` | Download and upload the Home Assistant OS configuration over SSH without passwords — menu 9, section 5.5 |
+| `tools/ha_dash.py` | Home Assistant dashboards over the WebSocket API — menu 10, section 5.6 |
 | `bridge/panel_bridge.py`, `bridge/install-termux.sh` | MQTT bridge for Termux on the panel (relays, IO, IR, climate) and its installer — section 4.4 |
 | `i18n/smt156.en.tsv`, `tools/i18n.py` | Script translation: line catalog and the `smt156.sh` build |
 | `README.md`, `README.ru.md` | Documentation in English and Russian |
@@ -336,6 +338,7 @@ sudo pacman -S --needed android-tools android-udev gptfdisk zstd pv mosquitto cu
 yay -S rkdeveloptool-git
 pipx install universal-silabs-flasher       # only for reflashing the Zigbee module
 pipx install bellows zigpy-cli              # Zigbee network info and backup (menu 6 → 5), optional
+sudo pacman -S --needed openssh git python-yaml   # menus 9 and 10 (HA configuration, dashboards)
 chmod +x smt156.sh smt156.ru.sh
 ./smt156.sh                                 # menu (English; with a Russian locale it opens smt156.ru.sh)
 ./smt156.sh --lang en diag                  # diagnostics right away, forced English
@@ -351,6 +354,8 @@ chmod +x smt156.sh smt156.ru.sh
 | 6. Zigbee → HA | Status; EFR32 bridge for ZHA (EZSP over TCP 6638, survives reboots, /system untouched); restore the stock gateway; MQTT mode instructions; module firmware and parameter backup, comparison with downloaded images, `.gbl` flashing, bridge speed (section 4.3). |
 | 7. panel_bridge bridge | Install the relay/IO/IR bridge in Termux on the panel, status and log, IR/climate access, removal (section 4.4). |
 | 8. APK installation | Files from the PC (.apk, .apks/.xapk/.apkm, folder), F-Droid (Termux etc.), removal, list (section 5.4). |
+| 9. HAOS and Panel Assistant configuration | Download the HA and add-on configuration without passwords, put it into a git repository, upload changes back with a check and rollback; Panel Assistant settings on the panel: download, upload, roll back, full `.hpb` backup (section 5.5). |
+| 10. Dashboards | List, download to YAML, upload into an existing dashboard, install a new one from a file, the panel's home dashboard (section 5.6). |
 
 ### 5.1. Network vs USB backup — how complete are they
 
@@ -420,6 +425,47 @@ Without the menu: `./smt156.sh apk file1.apk folder/ bundle.apks`. The script ex
 
 **`INSTALL_FAILED_VERIFICATION_FAILURE: Install not allowed`** — the package verifier rejected the ADB install. The script shows which verifiers the panel has, offers to turn verification off (`settings put global verifier_verify_adb_installs 0` and `package_verifier_enable 0`) and retries. Turn it back on with menu 8 → 6. If the refusal remains after that, it is a firmware restriction: install the APK on the panel itself through a file manager or ask the seller.
 
+### 5.5. Home Assistant OS and Panel Assistant configuration — menu 9
+
+**Home Assistant OS (items 9 → 1…4)** work through `tools/ha-config.sh` over SSH. HA needs the «Terminal & SSH» add-on (or «Advanced SSH & Web Terminal») with your public key in `authorized_keys`. If you have no key, the script creates `~/.ssh/haos_ed25519` and shows the line to paste there. The address, port, user and key path are remembered in `~/smt156/smt156.conf`.
+
+| Item | What it does |
+| --- | --- |
+| 9 → 1 | Downloads `/config` and (optionally) the add-on files and settings to `~/smt156/ha-config/ha-config-<date>/`, with a `.tar.gz` next to it. Passwords, tokens and keys become `REDACTED` on the server itself; `secrets.yaml`, `.storage`, databases and logs are never downloaded. The files can go straight into the configuration git repository (see below) |
+| 9 → 2 | Uploads changes back: from the latest downloaded folder, from the git repository, or from any `ha-config.sh` folder/archive. Shows the differences first and asks for confirmation. The server keeps a copy of the changed files, then runs `ha core check`; if the check fails, the files are put back. `REDACTED` lines keep their real values on the server. Optionally add-on settings and an HA restart |
+| 9 → 3 | Undoes the last upload (puts the files back from the copy on the server) |
+| 9 → 4 | The git repository folder with the configuration in the `/config` layout (e.g. your `home-assistant-config`) |
+
+**Configuration git repository.** On download only the files not excluded by the repository's `.gitignore` are copied into it; add-ons (`addon_configs`) are not copied, they have their own layout. Files that came from the server with `REDACTED` password placeholders (e.g. examples with a password) keep the repository version — to have them updated too, keep the passwords in `secrets.yaml` and write `!secret <name>` in the files. The script then shows `git status` and offers a commit; you run `git push` yourself. On upload from the repository the server gets the files tracked by git, except the `.git*` files, video and sound, and files over 5 MB.
+
+**Panel Assistant (items 9 → 5…9)** talk to the panel itself through the ha-paneld app's HTTP API on port 8888 (`http://panel-IP:8888`); no ADB needed. If the panel is in hardened mode it asks to approve the request on its screen (or in Home Assistant) — approve it and press Enter in the script.
+
+| Item | What it does |
+| --- | --- |
+| 9 → 5 | Downloads the panel settings to `~/smt156/pa-config/*.json` (`/api/v1/config/export`). Without passwords by default; with passwords only after approval on the panel, and the file gets mode 600 |
+| 9 → 6 | Uploads a settings file: a dry run with the list of changes first, then the apply, guarded against concurrent edits. To copy settings to another panel choose «file from another panel» — only the common settings are applied then |
+| 9 → 7 | The settings history on the panel itself: roll back to any earlier revision (this also undoes 9 → 6) |
+| 9 → 8 | Full panel backup into an encrypted `.hpb` file (all ha-paneld settings, optionally the HA Companion login). The archive password is not stored anywhere |
+| 9 → 9 | Restore from `.hpb`: the archive and password are checked first, then, after typing `YES`, written |
+
+The Panel Assistant integration also keeps a panel backup in `/config/panel_assistant/backups` before it updates the app — it is included in the downloaded configuration (9 → 1).
+
+Without the menu: `./smt156.sh haconf`.
+
+### 5.6. Home Assistant dashboards — menu 10
+
+They use the Home Assistant WebSocket API (`tools/ha_dash.py`, standard Python only; reading YAML files needs `python-yaml`). A long-lived token of an **admin** is needed — the panel user's token (section 3.1) will not do. The token is kept in the script's memory only.
+
+| Item | What it does |
+| --- | --- |
+| 10 → 1 | Lists dashboards: address, mode (`storage` — created in the UI, `yaml` — a file in `configuration.yaml`), title |
+| 10 → 2 | Downloads one or all dashboards to `~/smt156/dashboards/` as YAML (ready for «Edit → Raw configuration editor») |
+| 10 → 3 | Replaces an existing dashboard with a YAML/JSON file; the previous version is saved to `~/smt156/dashboards/backup/` |
+| 10 → 4 | Creates a new dashboard from a file (address with a hyphen, e.g. `dashboard-smt156`, title, icon) and optionally makes it the panel's home screen |
+| 10 → 5 | The panel's home dashboard: the Panel Assistant «Home dashboard» entity (`text.…_home_dashboard`), value `address/view-path`, e.g. `dashboard-smt156/home` |
+
+YAML-mode dashboards (e.g. `dashboard-panel` from `configuration.yaml`) cannot be changed over WebSocket — they are configuration files: edit the file and upload it with item 9 → 2. A file with `!include` or `!secret` tags works only in YAML mode. Without the menu: `./smt156.sh dash`.
+
 ## 6. Safety
 
 - Always make a full backup before flashing (reference one — menu 1 → 2, USB in Loader mode) and verify `SHA256SUMS.txt`.
@@ -427,6 +473,7 @@ Without the menu: `./smt156.sh apk file1.apk folder/ bundle.apks`. The script ex
 - Flash only files with the `ZX-SMT156` string for your board revision.
 - Backups contain personal data and Wi-Fi passwords — do not publish them. The same goes for `zigbee-network-backup.json` (network keys).
 - Do not control one device (light, relays) from two apps at the same time.
+- The downloaded HA configuration has no passwords but still holds addresses and device names; never publish a full `.hpb` panel backup, settings exported «with passwords», or the HA token.
 
 ## 7. Links
 

@@ -11,16 +11,19 @@
 #   6) Zigbee → Home Assistant — EFR32 bridge for ZHA (EZSP over TCP), MQTT mode, module firmware
 #   7) Relay/IO/IR bridge → Home Assistant — panel_bridge in Termux on the panel (MQTT)
 #   8) APK installation — files from the PC (.apk/.apks/.xapk/.apkm, folder), F-Droid; removal  (./smt156.sh apk file.apk …)
+#   9) HAOS configuration (SSH, no passwords) and Panel Assistant (panel settings): download / upload / roll back
+#  10) Home Assistant dashboards: download, upload, install a new one, the panel's home dashboard
 #
 #  Dependencies: sudo pacman -S --needed android-tools android-udev gptfdisk zstd pv mosquitto curl python-pipx
 #                pipx install universal-silabs-flasher  (Zigbee module firmware, menu 6)
 #                yay -S rkdeveloptool-git           (backup/flashing in Loader mode)
+#                sudo pacman -S --needed openssh git python-yaml  (menus 9 and 10)
 #  Work folder: $SMT156_DIR (default ~/smt156)
 #  Language: ./smt156.sh --lang ru  or  SMT156_LANG=ru — Russian version (smt156.ru.sh)
 # =============================================================================
 set -uo pipefail
 
-VERSION="3.7"
+VERSION="3.8"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -42,6 +45,8 @@ LINK=""            # usb | net
 ROOT=""            # adbroot | su0 | suc | none
 PANEL_IP=""
 HA_URL="http://homeassistant.local:8123"
+HA_SSH_HOST=""; HA_SSH_PORT=22; HA_SSH_USER=root; HA_SSH_KEY="$HOME/.ssh/haos_ed25519"   # Home Assistant SSH (menu 9)
+HA_GIT_DIR=""      # git repository with the HA configuration (menu 9)
 PA_PATTERN='paneld|panelassistant|panel_assistant|panel\.assistant'
 REMOVED=" "        # packages removed in this session (do not offer reinstall)
 mkdir -p "$WORKDIR"
@@ -70,6 +75,11 @@ save_conf() {
   cat > "$CONF" <<EOF
 PANEL_IP="${PANEL_IP}"
 HA_URL="${HA_URL}"
+HA_SSH_HOST="${HA_SSH_HOST}"
+HA_SSH_PORT="${HA_SSH_PORT}"
+HA_SSH_USER="${HA_SSH_USER}"
+HA_SSH_KEY="${HA_SSH_KEY}"
+HA_GIT_DIR="${HA_GIT_DIR}"
 EOF
 }
 
@@ -2407,6 +2417,425 @@ menu_apk() {
   esac
 }
 
+# =============================================================================
+#  9. HOME ASSISTANT OS AND PANEL ASSISTANT CONFIGURATION
+# =============================================================================
+pick_file() { # pick_file <folder> <pattern> <prompt> → path (default: the newest file)
+  local last; last=$(find "$1" -type f -name "$2" -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)
+  ask "$3" "$last"
+}
+
+hacfg_target() { # Home Assistant SSH for tools/ha-config.sh → HACFG (command) and HA_SSH_HOST
+  HACFG_SH="$SCRIPT_DIR/tools/ha-config.sh"
+  [[ -f "$HACFG_SH" ]] || { err "$HACFG_SH is missing — download the whole repository (the tools folder next to the script)."; return 1; }
+  need ssh "sudo pacman -S openssh" || return 1
+  HA_SSH_HOST=$(ask "Home Assistant SSH: address" "${HA_SSH_HOST:-$(sed -E 's#^https?://##; s#[:/].*##' <<<"$HA_URL")}")
+  HA_SSH_PORT=$(ask "SSH: port (Terminal & SSH add-on — 22)" "$HA_SSH_PORT")
+  HA_SSH_USER=$(ask "SSH: user" "$HA_SSH_USER")
+  if [[ ! -f "$HA_SSH_KEY" ]]; then
+    local k; for k in "$HOME/.ssh/id_ed25519" "$HOME/.ssh/id_rsa"; do [[ -f "$k" ]] && { HA_SSH_KEY="$k"; break; }; done
+  fi
+  HA_SSH_KEY=$(ask "SSH: private key" "$HA_SSH_KEY")
+  save_conf
+  HACFG=(bash "$HACFG_SH" -u "$HA_SSH_USER" -p "$HA_SSH_PORT" -k "$HA_SSH_KEY")
+  if [[ ! -f "$HA_SSH_KEY" ]]; then
+    warn "Key $HA_SSH_KEY does not exist."
+    yes_no "Create the key and show where to add it in Home Assistant?" || return 1
+    "${HACFG[@]}" --setup; pause
+  fi
+  ssh -i "$HA_SSH_KEY" -p "$HA_SSH_PORT" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
+    "$HA_SSH_USER@$HA_SSH_HOST" true 2>/dev/null && return 0
+  err "SSH login failed: key $HA_SSH_KEY, $HA_SSH_USER@$HA_SSH_HOST:$HA_SSH_PORT."
+  echo "  In HA: Settings → Add-ons → «Terminal & SSH» (or «Advanced SSH & Web Terminal») → Configuration →"
+  echo "  authorized_keys — add this line, save and restart the add-on:"
+  echo "  $(cat "$HA_SSH_KEY.pub" 2>/dev/null || echo "(no file $HA_SSH_KEY.pub)")"
+  return 1
+}
+
+ha_cfg_git_dir() { # git repository folder with the HA configuration (/config layout) → HA_GIT_DIR
+  need git "sudo pacman -S git" || return 1
+  local d top
+  d=$(ask "Git repository folder of the HA configuration" "${HA_GIT_DIR:-$HOME/home-assistant-config}")
+  d="${d/#\~/$HOME}"
+  top=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null) || { err "$d is not a git repository (git clone … or git init)"; return 1; }
+  [[ -f "$top/configuration.yaml" ]] || warn "No configuration.yaml in $top — the repository should mirror the /config folder."
+  HA_GIT_DIR="$top"; save_conf
+}
+
+ha_cfg_pull() {
+  say "HAOS: download the Home Assistant configuration (passwords, tokens and keys become REDACTED on the server itself)"
+  hacfg_target || return 1
+  local out="$WORKDIR/ha-config/ha-config-$(stamp)" args=()
+  echo "  1) HA configuration and all add-ons (addon_configs files and the «Configuration» tab)"
+  echo "  2) HA configuration and only some add-ons"
+  echo "  3) HA configuration only"
+  case "$(ask "Choice" 1)" in
+    2) args=(-a "$(ask "Add-ons: part of the name, several — separated by |" "asterisk|mosquitto")") ;;
+    3) args=(-A) ;;
+  esac
+  mkdir -p "$WORKDIR/ha-config"
+  "${HACFG[@]}" "${args[@]}" -o "$out" "$HA_SSH_HOST" || { err "Download failed"; return 1; }
+  chmod -R go-rwx "$out" "$out.tar.gz" 2>/dev/null
+  ok "Configuration: $out"
+  yes_no "Put the files into the configuration git repository?" && ha_cfg_to_git "$out"
+  return 0
+}
+
+ha_cfg_to_git() { # ha_cfg_to_git <downloaded folder> — update the git repository files (no commit unless asked)
+  local src="$1/homeassistant" repo list n=0 f
+  [[ -d "$src" ]] || { err "No homeassistant folder in $1"; return 1; }
+  ha_cfg_git_dir || return 1; repo="$HA_GIT_DIR"
+  list=$(mktemp)
+  (cd "$src" && find . -type f -printf '%P\n' | LC_ALL=C sort) > "$list.all"
+  git -C "$repo" check-ignore --stdin < "$list.all" | LC_ALL=C sort > "$list.ign"   # the repository's .gitignore
+  LC_ALL=C comm -23 "$list.all" "$list.ign" > "$list"
+  while IFS= read -r f; do
+    mkdir -p "$repo/$(dirname "$f")" && cp -p "$src/$f" "$repo/$f" && n=$((n + 1))
+  done < "$list"
+  ok "Files copied: $n (skipped by .gitignore: $(wc -l < "$list.ign"))"
+  echo "Add-ons (addon_configs) are not copied into the repository: they have their own layout — see $1/addon_configs."
+  git -C "$repo" ls-files | LC_ALL=C sort | LC_ALL=C comm -23 - "$list.all" > "$list.only"
+  [[ -s "$list.only" ]] && echo "Only in the repository (not on the server, not deleted): $(wc -l < "$list.only"), e.g.: $(head -5 "$list.only" | paste -sd' ' -)"
+  # files where the server sent passwords as REDACTED placeholders are left alone: the repository version stays
+  git -C "$repo" -c core.quotePath=false diff -U0 | awk '/^\+\+\+ b\//{f=substr($0,7)} /^\+[^+]/ && /REDACTED/ && f!="" {print f; f=""}' > "$list.red"
+  while IFS= read -r -d '' f; do grep -q REDACTED "$repo/$f" && printf '%s\n' "$f"; done \
+    < <(git -C "$repo" ls-files -z --others --exclude-standard) >> "$list.red"
+  if [[ -s "$list.red" ]]; then
+    warn "These files came from the server with passwords replaced by REDACTED — they are kept as in the repository:"
+    while IFS= read -r f; do
+      echo "    $f"
+      if git -C "$repo" ls-files --error-unmatch -- "$f" >/dev/null 2>&1; then git -C "$repo" checkout -q -- "$f"; else rm -f "$repo/$f"; fi
+    done < "$list.red"
+    echo "  To have them updated too, move the passwords to secrets.yaml and write !secret <name> in the files."
+  fi
+  grep -vxF -f "$list.red" "$list" > "$list.ok" || true
+  echo; git -C "$repo" status --short | head -40
+  if git -C "$repo" status --porcelain | grep -q . && yes_no "Commit these files?"; then
+    git -C "$repo" add --pathspec-from-file="$list.ok" && \
+      git -C "$repo" commit -q -m "Home Assistant config from $HA_SSH_HOST $(date '+%Y-%m-%d %H:%M')" && \
+      ok "Committed. To send it to GitHub: git -C \"$repo\" push"
+  fi
+  rm -f "$list" "$list.all" "$list.ign" "$list.only" "$list.red" "$list.ok"
+}
+
+ha_cfg_stage_git() { # the repository's tracked files in the ha-config.sh layout (homeassistant/ folder) → path
+  local st f
+  mkdir -p "$WORKDIR/ha-config"; st=$(mktemp -d "$WORKDIR/ha-config/.stage-XXXXXX") || return 1
+  mkdir -p "$st/homeassistant"
+  while IFS= read -r -d '' f; do
+    [[ -f "$HA_GIT_DIR/$f" && "$f" != .git* ]] || continue
+    case "${f,,}" in *.mp4|*.mkv|*.mov|*.avi|*.mp3|*.wav|*.gsm|*.ulaw|*.alaw) continue ;; esac   # video and sound are not needed in /config
+    if (( $(stat -c %s "$HA_GIT_DIR/$f") > 5242880 )); then echo "  skipped (over 5 MB): $f" >&2; continue; fi
+    mkdir -p "$st/homeassistant/$(dirname "$f")" && cp -p "$HA_GIT_DIR/$f" "$st/homeassistant/$f"
+  done < <(git -C "$HA_GIT_DIR" ls-files -z)
+  echo "$st"
+}
+
+ha_cfg_restore() {
+  say "HAOS: upload configuration changes to Home Assistant"
+  echo "The differences are shown first. Before writing, the server keeps a copy, the configuration is checked"
+  echo "(ha core check), and on an error the files are put back. REDACTED lines keep their real values on the server."
+  local last src stage="" rc opts=()
+  last=$(ls -1dt "$WORKDIR"/ha-config/ha-config-*/ 2>/dev/null | head -1); last=${last%/}
+  echo "  1) The latest downloaded folder${last:+: $last}"
+  echo "  2) The configuration git repository${HA_GIT_DIR:+: $HA_GIT_DIR}"
+  echo "  3) Another folder or .tar.gz archive made by ha-config.sh"
+  case "$(ask "Choice" 1)" in
+    1) [[ -n "$last" ]] || { err "No downloaded folders — use item 9 → 1 first"; return 1; }; src="$last" ;;
+    2) ha_cfg_git_dir || return 1; stage=$(ha_cfg_stage_git) || return 1; src="$stage" ;;
+    3) src=$(ask "Path" ""); src="${src/#\~/$HOME}"; [[ -e "$src" ]] || { err "$src does not exist"; return 1; } ;;
+    *) return 0 ;;
+  esac
+  if hacfg_target; then
+    [[ -d "$src/addon_options" ]] && yes_no "Upload the add-on settings too (the «Configuration» tab)?" && opts+=(-O)
+    yes_no "Restart Home Assistant and the changed add-ons after the upload?" && opts+=(-R)
+    "${HACFG[@]}" "${opts[@]}" --restore "$src" "$HA_SSH_HOST"; rc=$?
+  else rc=1; fi
+  [[ -n "$stage" ]] && rm -rf "$stage"
+  return $rc
+}
+
+ha_cfg_undo() {
+  say "HAOS: undo the last configuration upload"
+  hacfg_target || return 1
+  local opts=()
+  yes_no "Restart Home Assistant and the add-ons after the undo?" && opts+=(-R)
+  "${HACFG[@]}" "${opts[@]}" --undo "$HA_SSH_HOST"
+}
+
+# ------------------------------------------------- Panel Assistant: the ha-paneld HTTP API on the panel (port 8888)
+PA_HTTP_PORT=8888
+
+pa_http_base() { # ha-paneld API address → PA_BASE
+  need curl "sudo pacman -S curl" || return 1
+  local ip="$PANEL_IP"
+  [[ -z "$ip" ]] && adb_alive && ip=$(panel_ip)
+  PANEL_IP=$(ask "Panel IP" "$ip"); [[ -n "$PANEL_IP" ]] || return 1; save_conf
+  PA_BASE="http://$PANEL_IP:$PA_HTTP_PORT/api/v1"
+  curl -fsS -m 8 -o /dev/null "http://$PANEL_IP:$PA_HTTP_PORT/health" && return 0
+  err "The panel does not answer on http://$PANEL_IP:$PA_HTTP_PORT — Panel Assistant (ha-paneld) is not running or the IP is different."
+  return 1
+}
+
+pa_req() { # pa_req <method> <path> <response file> [curl arguments…] → HTTP code; waits for approval on the panel
+  local m="$1" p="$2" out="$3" code try; shift 3
+  for try in 1 2 3 4; do
+    code=$(curl -sS -m 300 -o "$out" -w '%{http_code}' -X "$m" "$PA_BASE$p" "$@") || code=000
+    if [[ "$code" == 202 ]] && grep -q 'approval-required' "$out" 2>/dev/null; then
+      warn "The panel asks for approval: allow the request on the panel's screen (or in Home Assistant), then press Enter." >&2
+      pause; continue
+    fi
+    break
+  done
+  echo "$code"
+}
+
+pa_cfg_export() {
+  say "Panel Assistant: download the panel settings"
+  pa_http_base || return 1
+  local dir="$WORKDIR/pa-config" q="" f code
+  mkdir -p "$dir"
+  echo "Usually without passwords (MQTT, HA login etc.): convenient to keep, compare and move settings."
+  yes_no "Include passwords too (the panel asks for approval, the file becomes secret)?" && q="?include_secrets=1"
+  f="$dir/pa-config-${PANEL_IP//./-}-$(stamp)${q:+-secrets}.json"
+  code=$(pa_req GET "/config/export$q" "$f")
+  [[ "$code" == 200 ]] || { err "The panel answered $code: $(head -c 300 "$f" 2>/dev/null)"; rm -f "$f"; return 1; }
+  python3 -I - "$f" <<'PY' || { rm -f "$f"; return 1; }
+import json, sys
+try:
+    b = json.load(open(sys.argv[1], encoding="utf-8"))
+    assert b.get("kind") == "ha-paneld-config" and isinstance(b.get("values"), dict)
+except Exception:
+    sys.exit("not a ha-paneld settings file")
+print(f"  {len(b['values'])} settings, panel {b.get('exported_by', '?')}, schema {b.get('schema')}")
+PY
+  [[ -n "$q" ]] && chmod 600 "$f"
+  ok "Panel settings: $f"
+}
+
+pa_cfg_import() {
+  say "Panel Assistant: upload settings to the panel"
+  pa_http_base || return 1
+  local f mode="" out code exp
+  f=$(pick_file "$WORKDIR/pa-config" '*.json' "Settings file"); f="${f/#\~/$HOME}"
+  [[ -f "$f" ]] || { err "No file $f"; return 1; }
+  yes_no "Is the file from another panel (move only the common settings, without passwords and panel-bound ones)?" && mode="mode=fleet"
+  out=$(mktemp)
+  code=$(pa_req POST "/config/import?dry_run=1${mode:+&$mode}" "$out" -H 'Content-Type: application/json' --data-binary "@$f")
+  [[ "$code" == 200 ]] || { err "The panel did not accept the file ($code): $(head -c 400 "$out")"; rm -f "$out"; return 1; }
+  exp=$(python3 -I - "$out" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1], encoding="utf-8"))
+ch = r.get("changes") or []
+for c in ch:
+    print(f"  {c.get('key')}: {c.get('from')} -> {c.get('to')}", file=sys.stderr)
+if r.get("skipped"):
+    print(f"  skipped: {', '.join(r['skipped'][:20])}", file=sys.stderr)
+for w in (r.get("warnings") or [])[:20]:
+    print(f"  ! {w}", file=sys.stderr)
+print(f"{len(ch)} {r.get('expected_cfg', '')}")
+PY
+  ) || { rm -f "$out"; return 1; }
+  if [[ "${exp%% *}" == 0 ]]; then ok "No changes — the panel already has these settings."; rm -f "$out"; return 0; fi
+  echo "Settings to change: ${exp%% *}"
+  if yes_no "Apply on the panel?"; then
+    code=$(pa_req POST "/config/import?expected_cfg=${exp#* }${mode:+&$mode}" "$out" -H 'Content-Type: application/json' --data-binary "@$f")
+    case "$code" in
+      200) ok "Done: $(head -c 300 "$out")"; echo "To put it back: menu 9 → 7 (roll back to an earlier revision)." ;;
+      409) err "The panel settings changed after the check — try again." ;;
+      *)   err "The panel answered $code: $(head -c 400 "$out")" ;;
+    esac
+  fi
+  rm -f "$out"
+}
+
+pa_cfg_revisions() {
+  say "Panel Assistant: roll the settings back to an earlier revision"
+  pa_http_base || return 1
+  local out code id; out=$(mktemp)
+  code=$(pa_req GET /config/revisions "$out")
+  [[ "$code" == 200 ]] || { err "The panel answered $code"; rm -f "$out"; return 1; }
+  python3 -I - "$out" <<'PY' || { rm -f "$out"; return 1; }
+import json, sys, time
+revs = json.load(open(sys.argv[1], encoding="utf-8"))
+if not revs:
+    sys.exit("no revisions on the panel")
+for r in revs:
+    ts = str(r.get("exported_at", ""))
+    when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(ts) / 1000)) if ts.isdigit() else ts
+    print(f"  {r.get('id'):>6}  {when}  {r.get('keys')} settings")
+PY
+  id=$(ask "Revision number (empty — cancel)" "")
+  [[ "$id" =~ ^[0-9]+$ ]] || { rm -f "$out"; return 0; }
+  code=$(pa_req POST "/config/revisions/$id/restore" "$out")
+  [[ "$code" == 200 ]] && ok "Settings restored: $(head -c 300 "$out")" || err "The panel answered $code: $(head -c 300 "$out")"
+  rm -f "$out"
+}
+
+pa_full_backup() {
+  say "Panel Assistant: full panel backup (encrypted .hpb)"
+  pa_http_base || return 1
+  local dir="$WORKDIR/pa-config" pw pw2 f code tmp comp=false
+  echo "The archive holds all ha-paneld settings, passwords included; it is encrypted with a password you choose."
+  read -r -s -p "Archive password: " pw; echo; read -r -s -p "Again: " pw2; echo
+  [[ -n "$pw" && "$pw" == "$pw2" ]] || { err "The password is empty or does not match"; return 1; }
+  yes_no "Add the HA Companion app login (if it is installed on the panel)?" && comp=true
+  mkdir -p "$dir"; tmp=$(mktemp); chmod 600 "$tmp"; printf '%s' "$pw" > "$tmp"; pw=""; pw2=""
+  f="$dir/pa-backup-${PANEL_IP//./-}-$(stamp).hpb"
+  code=$(pa_req POST /backup "$f" --data-urlencode "passphrase@$tmp" --data-urlencode "include_companion=$comp")
+  rm -f "$tmp"
+  [[ "$code" == 200 ]] || { err "The panel answered $code: $(head -c 300 "$f" 2>/dev/null)"; rm -f "$f"; return 1; }
+  chmod 600 "$f"; ok "Panel backup: $f ($(hbytes "$(stat -c %s "$f")"))"
+  warn "The archive password is not stored anywhere — without it there is no restore. Do not publish the archive."
+}
+
+pa_full_restore() {
+  say "Panel Assistant: restore the panel from a .hpb backup"
+  pa_http_base || return 1
+  local f pw hdr out code
+  f=$(pick_file "$WORKDIR/pa-config" '*.hpb' "Backup file"); f="${f/#\~/$HOME}"
+  [[ -f "$f" ]] || { err "No file $f"; return 1; }
+  read -r -s -p "Archive password: " pw; echo
+  hdr=$(mktemp); chmod 600 "$hdr"; printf 'X-Backup-Passphrase: %s\n' "$pw" > "$hdr"; pw=""; out=$(mktemp)
+  code=$(pa_req POST "/restore?dry_run=1" "$out" -H "@$hdr" -H 'Content-Type: application/octet-stream' --data-binary "@$f")
+  if [[ "$code" != 200 ]]; then
+    err "The archive check failed ($code): $(head -c 400 "$out")"
+  else
+    echo "Archive: $(head -c 600 "$out")"
+    if confirm_word "The restore overwrites the Panel Assistant settings on the panel (and the HA Companion login, if it is in the archive)."; then
+      code=$(pa_req POST /restore "$out" -H "@$hdr" -H 'Content-Type: application/octet-stream' --data-binary "@$f")
+      [[ "$code" == 200 ]] && ok "Restored: $(head -c 400 "$out")" || err "The panel answered $code: $(head -c 400 "$out")"
+    fi
+  fi
+  rm -f "$hdr" "$out"
+}
+
+menu_haconf() {
+  echo "${B}9. Home Assistant OS and Panel Assistant configuration${N}"
+  echo "  Home Assistant OS — over SSH (tools/ha-config.sh), passwords never leave the server:"
+  echo "  1) Download the HA and add-on configuration to the PC (and into a git repository)"
+  echo "  2) Upload changes to HA (differences → copy on the server → check → roll back on error)"
+  echo "  3) Undo the last upload"
+  echo "  4) Set the configuration git repository${HA_GIT_DIR:+ (now: $HA_GIT_DIR)}"
+  echo "  Panel Assistant on the panel — ha-paneld HTTP API, port $PA_HTTP_PORT:"
+  echo "  5) Download the panel settings (JSON)"
+  echo "  6) Upload settings to the panel (changes are shown first)"
+  echo "  7) Roll the panel settings back to an earlier revision"
+  echo "  8) Full panel backup (.hpb, encrypted)"
+  echo "  9) Restore the panel from a .hpb"
+  echo "  0) Back"
+  case "$(ask "Choice" 1)" in
+    1) ha_cfg_pull ;;
+    2) ha_cfg_restore ;;
+    3) ha_cfg_undo ;;
+    4) ha_cfg_git_dir && ok "Repository: $HA_GIT_DIR" ;;
+    5) pa_cfg_export ;;
+    6) pa_cfg_import ;;
+    7) pa_cfg_revisions ;;
+    8) pa_full_backup ;;
+    9) pa_full_restore ;;
+    *) return ;;
+  esac
+}
+
+# =============================================================================
+#  10. HOME ASSISTANT DASHBOARDS
+# =============================================================================
+DASH_DIR="$WORKDIR/dashboards"
+
+dash_tool() { # tools/ha_dash.py, HA address and an admin token (memory only)
+  DASH_PY="$SCRIPT_DIR/tools/ha_dash.py"
+  [[ -f "$DASH_PY" ]] || { err "$DASH_PY is missing — download the whole repository (the tools folder next to the script)."; return 1; }
+  need python3 "sudo pacman -S python" || return 1
+  HA_URL=$(ask "Home Assistant address" "$HA_URL"); save_conf
+  if [[ -z "$HA_TOKEN" ]]; then
+    echo "A long-lived token of an ADMIN user is needed: profile → Security → Long-lived access tokens."
+    echo "The panel user's token (no admin rights) will not do. The token is not written to disk."
+    read -r -s -p "Token: " HA_TOKEN; echo
+  fi
+  [[ -n "$HA_TOKEN" ]]
+}
+
+dash_run() { # dash_run <ha_dash.py command> …
+  HA_URL="$HA_URL" HA_TOKEN="$HA_TOKEN" SMT156_LANG="$SMT156_LANG" python3 -I "$DASH_PY" "$@"
+  local rc=$?
+  [[ $rc == 4 ]] && HA_TOKEN=""      # token rejected — ask again next time
+  return $rc
+}
+
+dash_download() {
+  say "Dashboards: download from Home Assistant into YAML files"
+  dash_tool || return 1
+  dash_run list || return 1
+  local u d
+  u=$(ask "Which dashboard (address from the list; all — every one)" all)
+  if [[ "$u" == all ]]; then d="$DASH_DIR/$(stamp)"; dash_run get-all "$d" && ok "Folder: $d"
+  else dash_run get "$u" "$DASH_DIR/$u-$(stamp).yaml"; fi
+}
+
+dash_upload() {
+  say "Dashboards: upload a file into an existing dashboard"
+  echo "For dashboards created in the HA interface. The current version is saved to $DASH_DIR/backup first."
+  echo "A YAML-mode dashboard (configuration.yaml) is a configuration file: change it and upload it with item 9 → 2."
+  dash_tool || return 1
+  dash_run list || return 1
+  local u f
+  u=$(ask "Dashboard address (lovelace — «Overview»)" ""); [[ -n "$u" ]] || return 0
+  f=$(pick_file "$DASH_DIR" '*.yaml' "File (.yaml or .json)"); f="${f/#\~/$HOME}"
+  [[ -f "$f" ]] || { err "No file $f"; return 1; }
+  yes_no "Replace dashboard «$u» with the contents of $f?" || return 0
+  dash_run put "$u" "$f" --backup-dir "$DASH_DIR/backup"
+}
+
+dash_install() {
+  say "Dashboards: install a dashboard from a file as a new one"
+  echo "The dashboard is created in interface mode (you can edit it in HA later). The file is dashboard YAML or JSON,"
+  echo "e.g. dashboards/panel_smt156.yaml from the configuration repository. If the address already exists, it is replaced"
+  echo "(the previous version is saved to $DASH_DIR/backup)."
+  dash_tool || return 1
+  local f u title icon side=()
+  f=$(ask "Dashboard file" "${HA_GIT_DIR:+$HA_GIT_DIR/dashboards/panel_smt156.yaml}"); f="${f/#\~/$HOME}"
+  [[ -f "$f" ]] || { err "No file $f"; return 1; }
+  u=$(ask "Dashboard address (lower-case latin, with a hyphen)" "dashboard-smt156")
+  title=$(ask "Title" "SMT156")
+  icon=$(ask "Icon" "mdi:tablet-dashboard")
+  yes_no "Hide it from the HA sidebar?" && side=(--no-sidebar)
+  dash_run put "$u" "$f" --create --title "$title" --icon "$icon" "${side[@]}" --backup-dir "$DASH_DIR/backup" || return 1
+  open_url "${HA_URL%/}/$u"
+  yes_no "Make it the panel's home screen (Panel Assistant → Home dashboard)?" && dash_set_home "$u"
+  return 0
+}
+
+dash_set_home() { # dash_set_home [dashboard address] — the Panel Assistant «Home dashboard» entity
+  say "Dashboards: the panel's home screen"
+  dash_tool || return 1
+  local rows ent val
+  rows=$(dash_run pa-home) || return 1
+  awk -F'\t' '{printf "  %s = %s\n", $1, $2}' <<<"$rows"
+  ent=$(ask "Entity" "$(head -1 <<<"$rows" | cut -f1)")
+  val=$(ask "Dashboard/view, e.g. dashboard-smt156/home" "${1:+$1/home}")
+  [[ -n "$val" ]] || return 0
+  dash_run set-home "$ent" "$val"
+}
+
+menu_dash() {
+  echo "${B}10. Home Assistant dashboards${N}"
+  echo "  1) List dashboards"
+  echo "  2) Download dashboard(s) into YAML files"
+  echo "  3) Upload a file into an existing dashboard"
+  echo "  4) Install a dashboard from a file as a new one (e.g. the SMT156 panel dashboard)"
+  echo "  5) The panel's home dashboard (Panel Assistant)"
+  echo "  0) Back"
+  case "$(ask "Choice" 1)" in
+    1) dash_tool && dash_run list ;;
+    2) dash_download ;;
+    3) dash_upload ;;
+    4) dash_install ;;
+    5) dash_set_home ;;
+    *) return ;;
+  esac
+}
+
 main_menu() {
   load_conf
   while true; do
@@ -2420,10 +2849,12 @@ main_menu() {
     echo "  6) Zigbee → Home Assistant (ZHA or MQTT)"
     echo "  7) Relay / IO / IR bridge → Home Assistant (panel_bridge)"
     echo "  8) APK installation (files from the PC, F-Droid), app removal"
+    echo "  9) HAOS and Panel Assistant configuration: download / upload"
+    echo " 10) Home Assistant dashboards: download / upload / install"
     echo "  c) Change connection      q) Quit"
     local c; read -r -p "Choice: " c || { echo; exit 0; }   # Ctrl+D — quit
     case "$c" in
-      1) menu_backup ;; 2) menu_rollback ;; 3) menu_flash ;; 4) menu_diag ;; 5) menu_readme ;; 6) menu_zigbee ;; 7) menu_bridge ;; 8) menu_apk ;;
+      1) menu_backup ;; 2) menu_rollback ;; 3) menu_flash ;; 4) menu_diag ;; 5) menu_readme ;; 6) menu_zigbee ;; 7) menu_bridge ;; 8) menu_apk ;; 9) menu_haconf ;; 10) menu_dash ;;
       c|C) SERIAL=""; LINK=""; ROOT=""; connect_panel ;;
       q|Q|0) exit 0 ;;
       *) warn "Unknown item" ;;
@@ -2441,6 +2872,8 @@ case "${1:-}" in
   bridge)   load_conf; menu_bridge ;;
   apk)      load_conf; shift; if (($#)); then connect_panel && { APK_FLAGS=(-r); for f in "$@"; do apk_install_one "$f"; done; }; else menu_apk; fi ;;
   readme)   load_conf; menu_readme ;;
+  haconf)   load_conf; menu_haconf ;;
+  dash)     load_conf; menu_dash ;;
   -h|--help) awk 'NR>1 && /^set -uo/ {exit} NR>1' "$0" | sed 's/^# \{0,1\}//' ;;
   *)        main_menu ;;
 esac

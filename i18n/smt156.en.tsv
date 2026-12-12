@@ -938,3 +938,155 @@ echo "Доп. настройки (panel_bridge.link.json): $(rsh "cat $TERMUX_HO
 bridge_link_json() { # bridge_link_json <файл> — показывать реле внутри устройства Panel Assistant?	bridge_link_json() { # bridge_link_json <file> — show the relays inside the Panel Assistant device?
 warn "иначе новые настройки (устройство Panel Assistant) мост не поймёт." >&2	warn "otherwise the bridge will not understand the new settings (Panel Assistant device)." >&2
 BRIDGE_MIN="3.6"     # версия моста, которую ждёт эта версия скрипта	BRIDGE_MIN="3.6"     # the bridge version this script version expects
+#   9) Конфигурация HAOS (SSH, без паролей) и Panel Assistant (настройки панели): скачать / загрузить / откатить	#   9) HAOS configuration (SSH, no passwords) and Panel Assistant (panel settings): download / upload / roll back
+#  10) Дашборды Home Assistant: скачать, загрузить, установить новый, домашний дашборд панели	#  10) Home Assistant dashboards: download, upload, install a new one, the panel's home dashboard
+#                sudo pacman -S --needed openssh git python-yaml  (меню 9 и 10)	#                sudo pacman -S --needed openssh git python-yaml  (menus 9 and 10)
+HA_SSH_HOST=""; HA_SSH_PORT=22; HA_SSH_USER=root; HA_SSH_KEY="$HOME/.ssh/haos_ed25519"   # SSH Home Assistant (меню 9)	HA_SSH_HOST=""; HA_SSH_PORT=22; HA_SSH_USER=root; HA_SSH_KEY="$HOME/.ssh/haos_ed25519"   # Home Assistant SSH (menu 9)
+HA_GIT_DIR=""      # git-репозиторий с конфигурацией HA (меню 9)	HA_GIT_DIR=""      # git repository with the HA configuration (menu 9)
+#  9. КОНФИГУРАЦИЯ HOME ASSISTANT OS И PANEL ASSISTANT	#  9. HOME ASSISTANT OS AND PANEL ASSISTANT CONFIGURATION
+pick_file() { # pick_file <папка> <шаблон> <подпись> → путь (по умолчанию самый новый файл)	pick_file() { # pick_file <folder> <pattern> <prompt> → path (default: the newest file)
+hacfg_target() { # SSH Home Assistant для tools/ha-config.sh → HACFG (команда) и HA_SSH_HOST	hacfg_target() { # Home Assistant SSH for tools/ha-config.sh → HACFG (command) and HA_SSH_HOST
+[[ -f "$HACFG_SH" ]] || { err "Нет $HACFG_SH — скачайте весь репозиторий (папка tools рядом со скриптом)."; return 1; }	[[ -f "$HACFG_SH" ]] || { err "$HACFG_SH is missing — download the whole repository (the tools folder next to the script)."; return 1; }
+HA_SSH_HOST=$(ask "SSH Home Assistant: адрес" "${HA_SSH_HOST:-$(sed -E 's#^https?://##; s#[:/].*##' <<<"$HA_URL")}")	HA_SSH_HOST=$(ask "Home Assistant SSH: address" "${HA_SSH_HOST:-$(sed -E 's#^https?://##; s#[:/].*##' <<<"$HA_URL")}")
+HA_SSH_PORT=$(ask "SSH: порт (дополнение Terminal & SSH — 22)" "$HA_SSH_PORT")	HA_SSH_PORT=$(ask "SSH: port (Terminal & SSH add-on — 22)" "$HA_SSH_PORT")
+HA_SSH_USER=$(ask "SSH: пользователь" "$HA_SSH_USER")	HA_SSH_USER=$(ask "SSH: user" "$HA_SSH_USER")
+HA_SSH_KEY=$(ask "SSH: закрытый ключ" "$HA_SSH_KEY")	HA_SSH_KEY=$(ask "SSH: private key" "$HA_SSH_KEY")
+warn "Ключа $HA_SSH_KEY нет."	warn "Key $HA_SSH_KEY does not exist."
+yes_no "Создать ключ и показать, куда добавить его в Home Assistant?" || return 1	yes_no "Create the key and show where to add it in Home Assistant?" || return 1
+err "Не удалось войти по SSH: ключ $HA_SSH_KEY, $HA_SSH_USER@$HA_SSH_HOST:$HA_SSH_PORT."	err "SSH login failed: key $HA_SSH_KEY, $HA_SSH_USER@$HA_SSH_HOST:$HA_SSH_PORT."
+echo "  В HA: Настройки → Дополнения → «Terminal & SSH» (или «Advanced SSH & Web Terminal») → Конфигурация →"	echo "  In HA: Settings → Add-ons → «Terminal & SSH» (or «Advanced SSH & Web Terminal») → Configuration →"
+echo "  authorized_keys — добавьте строку, сохраните и перезапустите дополнение:"	echo "  authorized_keys — add this line, save and restart the add-on:"
+echo "  $(cat "$HA_SSH_KEY.pub" 2>/dev/null || echo "(нет файла $HA_SSH_KEY.pub)")"	echo "  $(cat "$HA_SSH_KEY.pub" 2>/dev/null || echo "(no file $HA_SSH_KEY.pub)")"
+ha_cfg_git_dir() { # папка git-репозитория с конфигурацией HA (в формате /config) → HA_GIT_DIR	ha_cfg_git_dir() { # git repository folder with the HA configuration (/config layout) → HA_GIT_DIR
+d=$(ask "Папка git-репозитория конфигурации HA" "${HA_GIT_DIR:-$HOME/home-assistant-config}")	d=$(ask "Git repository folder of the HA configuration" "${HA_GIT_DIR:-$HOME/home-assistant-config}")
+top=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null) || { err "$d — не git-репозиторий (git clone … или git init)"; return 1; }	top=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null) || { err "$d is not a git repository (git clone … or git init)"; return 1; }
+[[ -f "$top/configuration.yaml" ]] || warn "В $top нет configuration.yaml — репозиторий должен повторять папку /config."	[[ -f "$top/configuration.yaml" ]] || warn "No configuration.yaml in $top — the repository should mirror the /config folder."
+say "HAOS: скачать конфигурацию Home Assistant (пароли, токены и ключи заменяются на REDACTED ещё на сервере)"	say "HAOS: download the Home Assistant configuration (passwords, tokens and keys become REDACTED on the server itself)"
+echo "  1) Конфигурация HA и все дополнения (файлы addon_configs и вкладка «Конфигурация»)"	echo "  1) HA configuration and all add-ons (addon_configs files and the «Configuration» tab)"
+echo "  2) Конфигурация HA и только некоторые дополнения"	echo "  2) HA configuration and only some add-ons"
+echo "  3) Только конфигурация HA"	echo "  3) HA configuration only"
+2) args=(-a "$(ask "Дополнения: часть имени, несколько — через |" "asterisk|mosquitto")") ;;	2) args=(-a "$(ask "Add-ons: part of the name, several — separated by |" "asterisk|mosquitto")") ;;
+"${HACFG[@]}" "${args[@]}" -o "$out" "$HA_SSH_HOST" || { err "Скачать не удалось"; return 1; }	"${HACFG[@]}" "${args[@]}" -o "$out" "$HA_SSH_HOST" || { err "Download failed"; return 1; }
+ok "Конфигурация: $out"	ok "Configuration: $out"
+yes_no "Разложить файлы по git-репозиторию конфигурации?" && ha_cfg_to_git "$out"	yes_no "Put the files into the configuration git repository?" && ha_cfg_to_git "$out"
+ha_cfg_to_git() { # ha_cfg_to_git <скачанная папка> — обновить файлы git-репозитория (без commit, если не попросить)	ha_cfg_to_git() { # ha_cfg_to_git <downloaded folder> — update the git repository files (no commit unless asked)
+[[ -d "$src" ]] || { err "В $1 нет папки homeassistant"; return 1; }	[[ -d "$src" ]] || { err "No homeassistant folder in $1"; return 1; }
+git -C "$repo" check-ignore --stdin < "$list.all" | LC_ALL=C sort > "$list.ign"   # .gitignore репозитория	git -C "$repo" check-ignore --stdin < "$list.all" | LC_ALL=C sort > "$list.ign"   # the repository's .gitignore
+ok "Скопировано файлов: $n (пропущено по .gitignore: $(wc -l < "$list.ign"))"	ok "Files copied: $n (skipped by .gitignore: $(wc -l < "$list.ign"))"
+echo "Дополнения (addon_configs) в репозиторий не копируются: у них своя раскладка — см. $1/addon_configs."	echo "Add-ons (addon_configs) are not copied into the repository: they have their own layout — see $1/addon_configs."
+[[ -s "$list.only" ]] && echo "Есть только в репозитории (на сервере нет, не удалялись): $(wc -l < "$list.only"), например: $(head -5 "$list.only" | paste -sd' ' -)"	[[ -s "$list.only" ]] && echo "Only in the repository (not on the server, not deleted): $(wc -l < "$list.only"), e.g.: $(head -5 "$list.only" | paste -sd' ' -)"
+warn "В $red изменённых строках пароли заменены на REDACTED (это значения с сервера)."	warn "In $red changed lines passwords are replaced by REDACTED (these values come from the server)."
+echo "  Не коммитьте их: вынесите значения в secrets.yaml и пишите в файлах !secret <имя>, затем скачайте снова."	echo "  Do not commit them: move the values to secrets.yaml, write !secret <name> in the files, then download again."
+elif git -C "$repo" status --porcelain | grep -q . && yes_no "Сделать commit этих файлов?"; then	elif git -C "$repo" status --porcelain | grep -q . && yes_no "Commit these files?"; then
+ok "Commit сделан. Отправить на GitHub: git -C \"$repo\" push"	ok "Committed. To send it to GitHub: git -C \"$repo\" push"
+ha_cfg_stage_git() { # отслеживаемые файлы репозитория в формате ha-config.sh (папка homeassistant/) → путь	ha_cfg_stage_git() { # the repository's tracked files in the ha-config.sh layout (homeassistant/ folder) → path
+if (( $(stat -c %s "$HA_GIT_DIR/$f") > 5242880 )); then echo "  пропущен (больше 5 МБ): $f" >&2; continue; fi	if (( $(stat -c %s "$HA_GIT_DIR/$f") > 5242880 )); then echo "  skipped (over 5 MB): $f" >&2; continue; fi
+say "HAOS: загрузить изменения конфигурации в Home Assistant"	say "HAOS: upload configuration changes to Home Assistant"
+echo "Сначала показываются отличия. Перед записью на сервере делается копия, конфигурация проверяется"	echo "The differences are shown first. Before writing, the server keeps a copy, the configuration is checked"
+echo "(ha core check), при ошибке файлы возвращаются. Строки REDACTED на сервере остаются с настоящими значениями."	echo "(ha core check), and on an error the files are put back. REDACTED lines keep their real values on the server."
+echo "  1) Последняя скачанная папка${last:+: $last}"	echo "  1) The latest downloaded folder${last:+: $last}"
+echo "  2) git-репозиторий конфигурации${HA_GIT_DIR:+: $HA_GIT_DIR}"	echo "  2) The configuration git repository${HA_GIT_DIR:+: $HA_GIT_DIR}"
+echo "  3) Другая папка или архив .tar.gz от ha-config.sh"	echo "  3) Another folder or .tar.gz archive made by ha-config.sh"
+1) [[ -n "$last" ]] || { err "Скачанных папок нет — сначала пункт 9 → 1"; return 1; }; src="$last" ;;	1) [[ -n "$last" ]] || { err "No downloaded folders — use item 9 → 1 first"; return 1; }; src="$last" ;;
+3) src=$(ask "Путь" ""); src="${src/#\~/$HOME}"; [[ -e "$src" ]] || { err "Нет $src"; return 1; } ;;	3) src=$(ask "Path" ""); src="${src/#\~/$HOME}"; [[ -e "$src" ]] || { err "$src does not exist"; return 1; } ;;
+[[ -d "$src/addon_options" ]] && yes_no "Загружать и настройки дополнений (вкладка «Конфигурация»)?" && opts+=(-O)	[[ -d "$src/addon_options" ]] && yes_no "Upload the add-on settings too (the «Configuration» tab)?" && opts+=(-O)
+yes_no "Перезапустить Home Assistant и изменённые дополнения после загрузки?" && opts+=(-R)	yes_no "Restart Home Assistant and the changed add-ons after the upload?" && opts+=(-R)
+say "HAOS: отменить последнюю загрузку конфигурации"	say "HAOS: undo the last configuration upload"
+yes_no "Перезапустить Home Assistant и дополнения после отмены?" && opts+=(-R)	yes_no "Restart Home Assistant and the add-ons after the undo?" && opts+=(-R)
+# ------------------------------------------------- Panel Assistant: HTTP-API ha-paneld на панели (порт 8888)	# ------------------------------------------------- Panel Assistant: the ha-paneld HTTP API on the panel (port 8888)
+pa_http_base() { # адрес API ha-paneld → PA_BASE	pa_http_base() { # ha-paneld API address → PA_BASE
+PANEL_IP=$(ask "IP панели" "$ip"); [[ -n "$PANEL_IP" ]] || return 1; save_conf	PANEL_IP=$(ask "Panel IP" "$ip"); [[ -n "$PANEL_IP" ]] || return 1; save_conf
+err "Панель не отвечает на http://$PANEL_IP:$PA_HTTP_PORT — Panel Assistant (ha-paneld) не запущен или IP другой."	err "The panel does not answer on http://$PANEL_IP:$PA_HTTP_PORT — Panel Assistant (ha-paneld) is not running or the IP is different."
+pa_req() { # pa_req <метод> <путь> <файл ответа> [аргументы curl…] → HTTP-код; ждёт подтверждения на панели	pa_req() { # pa_req <method> <path> <response file> [curl arguments…] → HTTP code; waits for approval on the panel
+warn "Панель просит подтверждения: разрешите запрос на экране панели (или в Home Assistant), затем нажмите Enter." >&2	warn "The panel asks for approval: allow the request on the panel's screen (or in Home Assistant), then press Enter." >&2
+say "Panel Assistant: скачать настройки панели"	say "Panel Assistant: download the panel settings"
+echo "Обычно — без паролей (MQTT, вход в HA и т. п.): так удобно хранить, сравнивать и переносить настройки."	echo "Usually without passwords (MQTT, HA login etc.): convenient to keep, compare and move settings."
+yes_no "Включить и пароли (панель попросит подтверждение, файл будет секретным)?" && q="?include_secrets=1"	yes_no "Include passwords too (the panel asks for approval, the file becomes secret)?" && q="?include_secrets=1"
+[[ "$code" == 200 ]] || { err "Панель ответила $code: $(head -c 300 "$f" 2>/dev/null)"; rm -f "$f"; return 1; }	[[ "$code" == 200 ]] || { err "The panel answered $code: $(head -c 300 "$f" 2>/dev/null)"; rm -f "$f"; return 1; }
+ok "Настройки панели: $f"	ok "Panel settings: $f"
+say "Panel Assistant: загрузить настройки на панель"	say "Panel Assistant: upload settings to the panel"
+f=$(pick_file "$WORKDIR/pa-config" '*.json' "Файл настроек"); f="${f/#\~/$HOME}"	f=$(pick_file "$WORKDIR/pa-config" '*.json' "Settings file"); f="${f/#\~/$HOME}"
+[[ -f "$f" ]] || { err "Нет файла $f"; return 1; }	[[ -f "$f" ]] || { err "No file $f"; return 1; }
+yes_no "Файл с другой панели (перенести только общие параметры, без паролей и того, что привязано к панели)?" && mode="mode=fleet"	yes_no "Is the file from another panel (move only the common settings, without passwords and panel-bound ones)?" && mode="mode=fleet"
+[[ "$code" == 200 ]] || { err "Панель не приняла файл ($code): $(head -c 400 "$out")"; rm -f "$out"; return 1; }	[[ "$code" == 200 ]] || { err "The panel did not accept the file ($code): $(head -c 400 "$out")"; rm -f "$out"; return 1; }
+if [[ "${exp%% *}" == 0 ]]; then ok "Изменений нет — на панели уже эти настройки."; rm -f "$out"; return 0; fi	if [[ "${exp%% *}" == 0 ]]; then ok "No changes — the panel already has these settings."; rm -f "$out"; return 0; fi
+echo "Изменится параметров: ${exp%% *}"	echo "Settings to change: ${exp%% *}"
+if yes_no "Применить на панели?"; then	if yes_no "Apply on the panel?"; then
+200) ok "Готово: $(head -c 300 "$out")"; echo "Вернуть как было: меню 9 → 7 (откат к прежней ревизии)." ;;	200) ok "Done: $(head -c 300 "$out")"; echo "To put it back: menu 9 → 7 (roll back to an earlier revision)." ;;
+409) err "Настройки на панели изменились после проверки — повторите." ;;	409) err "The panel settings changed after the check — try again." ;;
+*)   err "Панель ответила $code: $(head -c 400 "$out")" ;;	*)   err "The panel answered $code: $(head -c 400 "$out")" ;;
+say "Panel Assistant: откат настроек к прежней ревизии"	say "Panel Assistant: roll the settings back to an earlier revision"
+[[ "$code" == 200 ]] || { err "Панель ответила $code"; rm -f "$out"; return 1; }	[[ "$code" == 200 ]] || { err "The panel answered $code"; rm -f "$out"; return 1; }
+id=$(ask "Номер ревизии (пусто — отмена)" "")	id=$(ask "Revision number (empty — cancel)" "")
+[[ "$code" == 200 ]] && ok "Настройки возвращены: $(head -c 300 "$out")" || err "Панель ответила $code: $(head -c 300 "$out")"	[[ "$code" == 200 ]] && ok "Settings restored: $(head -c 300 "$out")" || err "The panel answered $code: $(head -c 300 "$out")"
+say "Panel Assistant: полный бэкап панели (зашифрованный .hpb)"	say "Panel Assistant: full panel backup (encrypted .hpb)"
+echo "В архиве — все настройки ha-paneld, включая пароли; он шифруется паролем, который вы зададите."	echo "The archive holds all ha-paneld settings, passwords included; it is encrypted with a password you choose."
+read -r -s -p "Пароль для архива: " pw; echo; read -r -s -p "Ещё раз: " pw2; echo	read -r -s -p "Archive password: " pw; echo; read -r -s -p "Again: " pw2; echo
+[[ -n "$pw" && "$pw" == "$pw2" ]] || { err "Пароль пустой или не совпал"; return 1; }	[[ -n "$pw" && "$pw" == "$pw2" ]] || { err "The password is empty or does not match"; return 1; }
+yes_no "Добавить вход приложения HA Companion (если оно стоит на панели)?" && comp=true	yes_no "Add the HA Companion app login (if it is installed on the panel)?" && comp=true
+chmod 600 "$f"; ok "Бэкап панели: $f ($(hbytes "$(stat -c %s "$f")"))"	chmod 600 "$f"; ok "Panel backup: $f ($(hbytes "$(stat -c %s "$f")"))"
+warn "Пароль архива нигде не сохраняется — без него восстановить нельзя. Архив не выкладывайте."	warn "The archive password is not stored anywhere — without it there is no restore. Do not publish the archive."
+say "Panel Assistant: восстановить панель из бэкапа .hpb"	say "Panel Assistant: restore the panel from a .hpb backup"
+f=$(pick_file "$WORKDIR/pa-config" '*.hpb' "Файл бэкапа"); f="${f/#\~/$HOME}"	f=$(pick_file "$WORKDIR/pa-config" '*.hpb' "Backup file"); f="${f/#\~/$HOME}"
+read -r -s -p "Пароль архива: " pw; echo	read -r -s -p "Archive password: " pw; echo
+err "Проверка архива не прошла ($code): $(head -c 400 "$out")"	err "The archive check failed ($code): $(head -c 400 "$out")"
+echo "Архив: $(head -c 600 "$out")"	echo "Archive: $(head -c 600 "$out")"
+if confirm_word "Восстановление перезапишет настройки Panel Assistant на панели (и вход HA Companion, если он есть в архиве)."; then	if confirm_word "The restore overwrites the Panel Assistant settings on the panel (and the HA Companion login, if it is in the archive)."; then
+[[ "$code" == 200 ]] && ok "Восстановлено: $(head -c 400 "$out")" || err "Панель ответила $code: $(head -c 400 "$out")"	[[ "$code" == 200 ]] && ok "Restored: $(head -c 400 "$out")" || err "The panel answered $code: $(head -c 400 "$out")"
+echo "${B}9. Конфигурация Home Assistant OS и Panel Assistant${N}"	echo "${B}9. Home Assistant OS and Panel Assistant configuration${N}"
+echo "  Home Assistant OS — по SSH (tools/ha-config.sh), пароли не покидают сервер:"	echo "  Home Assistant OS — over SSH (tools/ha-config.sh), passwords never leave the server:"
+echo "  1) Скачать конфигурацию HA и дополнений на ПК (и в git-репозиторий)"	echo "  1) Download the HA and add-on configuration to the PC (and into a git repository)"
+echo "  2) Загрузить изменения в HA (отличия → копия на сервере → проверка → откат при ошибке)"	echo "  2) Upload changes to HA (differences → copy on the server → check → roll back on error)"
+echo "  3) Отменить последнюю загрузку"	echo "  3) Undo the last upload"
+echo "  4) Указать git-репозиторий конфигурации${HA_GIT_DIR:+ (сейчас: $HA_GIT_DIR)}"	echo "  4) Set the configuration git repository${HA_GIT_DIR:+ (now: $HA_GIT_DIR)}"
+echo "  Panel Assistant на панели — HTTP-API ha-paneld, порт $PA_HTTP_PORT:"	echo "  Panel Assistant on the panel — ha-paneld HTTP API, port $PA_HTTP_PORT:"
+echo "  5) Скачать настройки панели (JSON)"	echo "  5) Download the panel settings (JSON)"
+echo "  6) Загрузить настройки на панель (сначала показ изменений)"	echo "  6) Upload settings to the panel (changes are shown first)"
+echo "  7) Откатить настройки панели к прежней ревизии"	echo "  7) Roll the panel settings back to an earlier revision"
+echo "  8) Полный бэкап панели (.hpb, зашифрованный)"	echo "  8) Full panel backup (.hpb, encrypted)"
+echo "  9) Восстановить панель из .hpb"	echo "  9) Restore the panel from a .hpb"
+4) ha_cfg_git_dir && ok "Репозиторий: $HA_GIT_DIR" ;;	4) ha_cfg_git_dir && ok "Repository: $HA_GIT_DIR" ;;
+#  10. ДАШБОРДЫ HOME ASSISTANT	#  10. HOME ASSISTANT DASHBOARDS
+dash_tool() { # tools/ha_dash.py, адрес HA и токен администратора (только в памяти)	dash_tool() { # tools/ha_dash.py, HA address and an admin token (memory only)
+[[ -f "$DASH_PY" ]] || { err "Нет $DASH_PY — скачайте весь репозиторий (папка tools рядом со скриптом)."; return 1; }	[[ -f "$DASH_PY" ]] || { err "$DASH_PY is missing — download the whole repository (the tools folder next to the script)."; return 1; }
+echo "Нужен долгосрочный токен пользователя-АДМИНИСТРАТОРА: профиль → Безопасность → Долгосрочные токены доступа."	echo "A long-lived token of an ADMIN user is needed: profile → Security → Long-lived access tokens."
+echo "Токен пользователя панели (без прав администратора) не подойдёт. На диск токен не сохраняется."	echo "The panel user's token (no admin rights) will not do. The token is not written to disk."
+read -r -s -p "Токен: " HA_TOKEN; echo	read -r -s -p "Token: " HA_TOKEN; echo
+dash_run() { # dash_run <команда ha_dash.py> …	dash_run() { # dash_run <ha_dash.py command> …
+[[ $rc == 4 ]] && HA_TOKEN=""      # токен не принят — спросить заново в следующий раз	[[ $rc == 4 ]] && HA_TOKEN=""      # token rejected — ask again next time
+say "Дашборды: скачать с Home Assistant в файлы YAML"	say "Dashboards: download from Home Assistant into YAML files"
+u=$(ask "Какой дашборд (адрес из списка; all — все)" all)	u=$(ask "Which dashboard (address from the list; all — every one)" all)
+if [[ "$u" == all ]]; then d="$DASH_DIR/$(stamp)"; dash_run get-all "$d" && ok "Папка: $d"	if [[ "$u" == all ]]; then d="$DASH_DIR/$(stamp)"; dash_run get-all "$d" && ok "Folder: $d"
+say "Дашборды: загрузить файл в существующий дашборд"	say "Dashboards: upload a file into an existing dashboard"
+echo "Для дашбордов, созданных в интерфейсе HA. Текущая версия сначала сохраняется в $DASH_DIR/backup."	echo "For dashboards created in the HA interface. The current version is saved to $DASH_DIR/backup first."
+echo "Дашборд в режиме YAML (configuration.yaml) — это файл конфигурации: меняйте его и загружайте пунктом 9 → 2."	echo "A YAML-mode dashboard (configuration.yaml) is a configuration file: change it and upload it with item 9 → 2."
+u=$(ask "Адрес дашборда (lovelace — «Обзор»)" ""); [[ -n "$u" ]] || return 0	u=$(ask "Dashboard address (lovelace — «Overview»)" ""); [[ -n "$u" ]] || return 0
+f=$(pick_file "$DASH_DIR" '*.yaml' "Файл (.yaml или .json)"); f="${f/#\~/$HOME}"	f=$(pick_file "$DASH_DIR" '*.yaml' "File (.yaml or .json)"); f="${f/#\~/$HOME}"
+yes_no "Заменить дашборд «$u» содержимым $f?" || return 0	yes_no "Replace dashboard «$u» with the contents of $f?" || return 0
+say "Дашборды: установить дашборд из файла как новый"	say "Dashboards: install a dashboard from a file as a new one"
+echo "Создаётся дашборд в режиме интерфейса (потом его можно править в HA). Файл — YAML или JSON дашборда,"	echo "The dashboard is created in interface mode (you can edit it in HA later). The file is dashboard YAML or JSON,"
+echo "например dashboards/panel_smt156.yaml из репозитория конфигурации. Если такой адрес уже есть — он заменяется"	echo "e.g. dashboards/panel_smt156.yaml from the configuration repository. If the address already exists, it is replaced"
+echo "(прежняя версия сохраняется в $DASH_DIR/backup)."	echo "(the previous version is saved to $DASH_DIR/backup)."
+f=$(ask "Файл дашборда" "${HA_GIT_DIR:+$HA_GIT_DIR/dashboards/panel_smt156.yaml}"); f="${f/#\~/$HOME}"	f=$(ask "Dashboard file" "${HA_GIT_DIR:+$HA_GIT_DIR/dashboards/panel_smt156.yaml}"); f="${f/#\~/$HOME}"
+u=$(ask "Адрес дашборда (строчная латиница, с дефисом)" "dashboard-smt156")	u=$(ask "Dashboard address (lower-case latin, with a hyphen)" "dashboard-smt156")
+title=$(ask "Название" "SMT156")	title=$(ask "Title" "SMT156")
+icon=$(ask "Значок" "mdi:tablet-dashboard")	icon=$(ask "Icon" "mdi:tablet-dashboard")
+yes_no "Скрыть из боковой панели HA?" && side=(--no-sidebar)	yes_no "Hide it from the HA sidebar?" && side=(--no-sidebar)
+yes_no "Сделать его домашним экраном панели (Panel Assistant → Home dashboard)?" && dash_set_home "$u"	yes_no "Make it the panel's home screen (Panel Assistant → Home dashboard)?" && dash_set_home "$u"
+dash_set_home() { # dash_set_home [адрес дашборда] — сущность Panel Assistant «Home dashboard»	dash_set_home() { # dash_set_home [dashboard address] — the Panel Assistant «Home dashboard» entity
+say "Дашборды: домашний экран панели"	say "Dashboards: the panel's home screen"
+ent=$(ask "Сущность" "$(head -1 <<<"$rows" | cut -f1)")	ent=$(ask "Entity" "$(head -1 <<<"$rows" | cut -f1)")
+val=$(ask "Дашборд/вид, например dashboard-smt156/home" "${1:+$1/home}")	val=$(ask "Dashboard/view, e.g. dashboard-smt156/home" "${1:+$1/home}")
+echo "${B}10. Дашборды Home Assistant${N}"	echo "${B}10. Home Assistant dashboards${N}"
+echo "  1) Список дашбордов"	echo "  1) List dashboards"
+echo "  2) Скачать дашборд(ы) в файлы YAML"	echo "  2) Download dashboard(s) into YAML files"
+echo "  3) Загрузить файл в существующий дашборд"	echo "  3) Upload a file into an existing dashboard"
+echo "  4) Установить дашборд из файла как новый (например, дашборд панели SMT156)"	echo "  4) Install a dashboard from a file as a new one (e.g. the SMT156 panel dashboard)"
+echo "  5) Домашний дашборд панели (Panel Assistant)"	echo "  5) The panel's home dashboard (Panel Assistant)"
+echo "  9) Конфигурация HAOS и Panel Assistant: скачать / загрузить"	echo "  9) HAOS and Panel Assistant configuration: download / upload"
+echo " 10) Дашборды Home Assistant: скачать / загрузить / установить"	echo " 10) Home Assistant dashboards: download / upload / install"
+# файлы, где с сервера пришли пароли-заглушки REDACTED, не трогаем: в них остаётся версия репозитория	# files where the server sent passwords as REDACTED placeholders are left alone: the repository version stays
+warn "В этих файлах с сервера пришли пароли, заменённые на REDACTED, — они оставлены как в репозитории:"	warn "These files came from the server with passwords replaced by REDACTED — they are kept as in the repository:"
+echo "  Чтобы и они обновлялись, вынесите пароли в secrets.yaml и пишите в файлах !secret <имя>."	echo "  To have them updated too, move the passwords to secrets.yaml and write !secret <name> in the files."
+if git -C "$repo" status --porcelain | grep -q . && yes_no "Сделать commit этих файлов?"; then	if git -C "$repo" status --porcelain | grep -q . && yes_no "Commit these files?"; then
+case "${f,,}" in *.mp4|*.mkv|*.mov|*.avi|*.mp3|*.wav|*.gsm|*.ulaw|*.alaw) continue ;; esac   # видео и звук не нужны в /config	case "${f,,}" in *.mp4|*.mkv|*.mov|*.avi|*.mp3|*.wav|*.gsm|*.ulaw|*.alaw) continue ;; esac   # video and sound are not needed in /config
