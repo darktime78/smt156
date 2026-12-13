@@ -13,6 +13,7 @@
 #   8) APK installation — files from the PC (.apk/.apks/.xapk/.apkm, folder), F-Droid; removal  (./smt156.sh apk file.apk …)
 #   9) HAOS configuration (SSH, no passwords) and Panel Assistant (panel settings): download / upload / roll back
 #  10) Home Assistant dashboards: download, upload, install a new one, the panel's home dashboard
+#  11) Dahua doorbell: melodies to the panel (system sounds) and to HA, a Linphone config and loading it onto the panel
 #
 #  Dependencies: sudo pacman -S --needed android-tools android-udev gptfdisk zstd pv mosquitto curl python-pipx
 #                pipx install universal-silabs-flasher  (Zigbee module firmware, menu 6)
@@ -23,7 +24,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="3.8"
+VERSION="3.9"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -47,6 +48,7 @@ PANEL_IP=""
 HA_URL="http://homeassistant.local:8123"
 HA_SSH_HOST=""; HA_SSH_PORT=22; HA_SSH_USER=root; HA_SSH_KEY="$HOME/.ssh/haos_ed25519"   # Home Assistant SSH (menu 9)
 HA_GIT_DIR=""      # git repository with the HA configuration (menu 9)
+DAHUA_DIR=""; SIP_SERVER=""   # doorbell project and the Asterisk SIP server (menu 11)
 PA_PATTERN='paneld|panelassistant|panel_assistant|panel\.assistant'
 REMOVED=" "        # packages removed in this session (do not offer reinstall)
 mkdir -p "$WORKDIR"
@@ -80,6 +82,8 @@ HA_SSH_PORT="${HA_SSH_PORT}"
 HA_SSH_USER="${HA_SSH_USER}"
 HA_SSH_KEY="${HA_SSH_KEY}"
 HA_GIT_DIR="${HA_GIT_DIR}"
+DAHUA_DIR="${DAHUA_DIR}"
+SIP_SERVER="${SIP_SERVER}"
 EOF
 }
 
@@ -2836,6 +2840,296 @@ menu_dash() {
   esac
 }
 
+# =============================================================================
+#  11. DAHUA DOORBELL: MELODIES AND LINPHONE
+# =============================================================================
+LIN_PKG=org.linphone
+
+dahua_dir() { # doorbell project folder (dahua-vto2311-home-assistant) → DAHUA_DIR
+  local d
+  d=$(ask "Doorbell project folder (dahua-vto2311-home-assistant)" "${DAHUA_DIR:-$HOME/dahua-vto2311-home-assistant}")
+  d="${d/#\~/$HOME}"
+  [[ -d "$d/media/doorbell_sounds" || -d "$d/linphone" ]] || { err "$d has no media/doorbell_sounds and no linphone — not that project"; return 1; }
+  DAHUA_DIR="$d"; save_conf
+}
+
+ring_sources() { # ring_sources <file|folder> → list of audio files (one per line)
+  local s="$1"
+  if [[ -d "$s" ]]; then
+    find "$s" -maxdepth 1 -type f \( -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.wav' -o -iname '*.m4a' \
+      -o -iname '*.flac' -o -iname '*.opus' -o -iname '*.aac' \) | sort
+  elif [[ -f "$s" ]]; then echo "$s"; fi
+}
+
+ring_name() { # safe file name: Cyrillic → Latin, everything else → «_» (only A-Z a-z 0-9 . _ -)
+  python3 -I -c 'import re,sys
+t=dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюя","a b v g d e e zh z i y k l m n o p r s t u f kh ts ch sh shch _ y _ e yu ya".split()))
+n=sys.argv[1].rsplit("/",1)[-1]
+n="".join(t.get(c.lower(),c).capitalize() if c.isupper() and c.lower() in t else t.get(c,c) for c in n)
+n=re.sub(r"[^A-Za-z0-9._-]+","_",n).replace("_.",".").strip("_")
+n="melody"+n if not n or n.startswith(".") else n
+print(re.sub(r"_+","_",n))' "$1"
+}
+
+ring_ask_src() { # ask for a melody file or folder (default: the doorbell project's sounds)
+  local def=""
+  [[ -n "$DAHUA_DIR" && -d "$DAHUA_DIR/media/doorbell_sounds" ]] && def="$DAHUA_DIR/media/doorbell_sounds"
+  local s; s=$(ask "Melody file or folder with melodies (mp3, ogg, wav, m4a, flac)" "$def"); echo "${s/#\~/$HOME}"
+}
+
+ring_query() { # ring_query <where> → lines «id|name|folder» from the Android media library (external storage)
+  ash "content query --uri content://media/external/audio/media --projection _id:_display_name:relative_path --where \"$1\"" |
+    sed -n 's/^Row: [0-9]* _id=\([0-9]*\), _display_name=\(.*\), relative_path=\(.*\)$/\1|\2|\3/p'
+}
+
+ring_scan() { # ring_scan <name> <folder> → content:// of the melody once the media library sees it
+  local n="$1" dir="$2" p="/storage/emulated/0/$2/$1" try id
+  for try in 0 1 2 3; do
+    case $try in
+      1) ash "cmd media_scanner scan-file '$p'" >/dev/null ;;
+      2) ash "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file://$p'" >/dev/null ;;
+      3) ash "content call --uri content://media --method scan_volume --arg external_primary" >/dev/null ;;
+    esac
+    for _ in 1 2 3 4; do
+      id=$(ring_query "_display_name='$n' AND relative_path='$dir/'" | head -1 | cut -d'|' -f1)
+      [[ -n "$id" ]] && { echo "content://media/external/audio/media/$id"; return 0; }
+      (( try == 0 )) && break
+      sleep 1
+    done
+  done
+  return 1
+}
+
+ring_set_default() { # ring_set_default <ringtone|notification_sound|alarm_alert> <uri>
+  ash "settings put system $1 '$2'" >/dev/null
+  [[ "$(ash "settings get system $1")" == "$2" ]] && ok "Android: $1 = $2" || err "Could not write $1"
+}
+
+ring_upload() {
+  say "Melody to the panel — into the Android system sound list"
+  connect_panel || return 1
+  local src dir kind f n uri cnt=0 last="" files
+  src=$(ring_ask_src)
+  files=$(ring_sources "$src"); [[ -n "$files" ]] || { err "No audio files: $src"; return 1; }
+  echo "  1) Ringtones — call melodies: the Linphone ringtone, a long ring (recommended for the doorbell)"
+  echo "  2) Notifications — notification sounds, a short signal"
+  echo "  3) Alarms — alarms and sirens"
+  case "$(ask "Folder on the panel" 1)" in
+    2) dir=Notifications; kind=notification_sound ;;
+    3) dir=Alarms; kind=alarm_alert ;;
+    *) dir=Ringtones; kind=ringtone ;;
+  esac
+  ash "mkdir -p /sdcard/$dir" >/dev/null
+  while IFS= read -r f; do
+    n=$(ring_name "$f")
+    adb -s "$SERIAL" push "$f" "/sdcard/$dir/$n" >/dev/null 2>&1 || { err "$n: copy failed"; continue; }
+    if uri=$(ring_scan "$n" "$dir"); then ok "$dir/$n → $uri"; last="$uri"; cnt=$((cnt + 1))
+    else warn "$dir/$n is copied but the media library does not see it yet — reboot the panel and it will appear."; fi
+  done <<<"$files"
+  (( cnt > 0 )) || return 0
+  if (( cnt == 1 )) && yes_no "Make it the Android default sound ($kind)?"; then ring_set_default "$kind" "$last"; fi
+  echo "Linphone ringtone: item 11 → 4 offers to pick a melody when it creates the config,"
+  echo "or in Linphone on the panel: Settings → Calls → Ringtone."
+}
+
+ring_manage() {
+  say "Melodies on the panel"
+  connect_panel || return 1
+  local rows i=0 id name rel mark sel act cur_r cur_n cur_a
+  rows=$(ring_query "relative_path IN ('Ringtones/','Notifications/','Alarms/')")
+  [[ -n "$rows" ]] || { warn "No own melodies in Ringtones / Notifications / Alarms — item 11 → 1."; return 0; }
+  cur_r=$(ash "settings get system ringtone"); cur_n=$(ash "settings get system notification_sound"); cur_a=$(ash "settings get system alarm_alert")
+  while IFS='|' read -r id name rel; do
+    i=$((i + 1)); mark=""
+    [[ "${cur_r%%\?*}" == */$id ]] && mark+=" [ringtone]"
+    [[ "${cur_n%%\?*}" == */$id ]] && mark+=" [notifications]"
+    [[ "${cur_a%%\?*}" == */$id ]] && mark+=" [alarm]"
+    printf '  %2d) %s%s%s\n' "$i" "$rel" "$name" "$mark"
+  done <<<"$rows"
+  sel=$(ask "Melody number (empty — exit)" "")
+  [[ "$sel" =~ ^[0-9]+$ ]] && (( sel >= 1 && sel <= i )) || return 0
+  IFS='|' read -r id name rel <<<"$(sed -n "${sel}p" <<<"$rows")"
+  echo "  1) Default ringtone   2) Notification sound   3) Alarm   4) Delete from the panel"
+  act=$(ask "Action" 1)
+  case "$act" in
+    1) ring_set_default ringtone "content://media/external/audio/media/$id" ;;
+    2) ring_set_default notification_sound "content://media/external/audio/media/$id" ;;
+    3) ring_set_default alarm_alert "content://media/external/audio/media/$id" ;;
+    4) yes_no "Delete $rel$name?" && { ash "content delete --uri content://media/external/audio/media/$id" >/dev/null
+         ash "rm -f '/sdcard/$rel$name'" >/dev/null; ok "Deleted: $rel$name"; } ;;
+  esac
+}
+
+ring_pick_panel() { # pick a melody on the panel for Linphone → content:// (empty — the system one)
+  local rows i=0 id name rel sel
+  rows=$(ring_query "relative_path IN ('Ringtones/','Notifications/','Alarms/')")
+  [[ -n "$rows" ]] || return 0
+  echo "Linphone ringtone on the panel:" >&2
+  echo "   0) the system ringtone" >&2
+  while IFS='|' read -r id name rel; do i=$((i + 1)); printf '  %2d) %s%s\n' "$i" "$rel" "$name" >&2; done <<<"$rows"
+  sel=$(ask "Number" 0)
+  [[ "$sel" =~ ^[0-9]+$ ]] && (( sel >= 1 && sel <= i )) || return 0
+  echo "content://media/external/audio/media/$(sed -n "${sel}p" <<<"$rows" | cut -d'|' -f1)"
+}
+
+ring_to_ha() {
+  say "Melody in Home Assistant — for the doorbell ring (Raspberry Pi speaker) and for the panel by link"
+  local src files f n www=0 names=()
+  src=$(ring_ask_src)
+  files=$(ring_sources "$src"); [[ -n "$files" ]] || { err "No audio files: $src"; return 1; }
+  hacfg_target || return 1
+  yes_no "Also put it into /config/www/doorbell_sounds (the panel plays the chime by the /local/… link)?" && www=1
+  local sshc=(ssh -i "$HA_SSH_KEY" -p "$HA_SSH_PORT" -o BatchMode=yes -o ConnectTimeout=10 "$HA_SSH_USER@$HA_SSH_HOST")
+  while IFS= read -r f; do
+    n=$(ring_name "$f")
+    "${sshc[@]}" "mkdir -p /media/doorbell_sounds && cat > '/media/doorbell_sounds/$n'" < "$f" \
+      && ok "/media/doorbell_sounds/$n" || { err "$n: copy failed"; continue; }
+    (( www )) && "${sshc[@]}" "d=/homeassistant; [ -d \$d ] || d=/config; mkdir -p \$d/www/doorbell_sounds && cat > \$d/www/doorbell_sounds/'$n'" < "$f" \
+      && ok "/config/www/doorbell_sounds/$n"
+    names+=("$n")
+  done <<<"$files"
+  (( ${#names[@]} )) || return 1
+  echo
+  echo "To pick the melody on the dashboard, add it to packages/doorbell.yaml,"
+  echo "to the input_select.doorbell_chime → options list (before «random»), then Developer tools → YAML → «Input selects»:"
+  printf '      - %s\n' "${names[@]}"
+  echo "Check: Media → My media → doorbell_sounds."
+}
+
+lin_installed() { # Linphone on the panel? if not, offer to install it from F-Droid
+  ash "pm list packages $LIN_PKG" | grep -qx "package:$LIN_PKG" && return 0
+  warn "Linphone ($LIN_PKG) is not installed on the panel."
+  yes_no "Install it from F-Droid?" || return 1
+  fdroid_install "$LIN_PKG" || return 1
+  lin_perms
+  warn "Open Linphone on the panel once, accept the terms and come back here."; pause
+}
+
+lin_perms() {
+  say "Linphone on the panel: permissions for a call above all windows"
+  connect_panel || return 1
+  ash "pm list packages $LIN_PKG" | grep -qx "package:$LIN_PKG" || { err "Linphone is not installed (item 11 → 5)"; return 1; }
+  local p r
+  for p in RECORD_AUDIO CAMERA POST_NOTIFICATIONS BLUETOOTH_CONNECT READ_PHONE_STATE; do
+    r=$(ash "pm grant $LIN_PKG android.permission.$p 2>&1")
+    [[ -z "$r" ]] && ok "permission $p" || echo "  — $p: not needed by this version"
+  done
+  for p in SYSTEM_ALERT_WINDOW USE_FULL_SCREEN_INTENT RUN_ANY_IN_BACKGROUND; do
+    r=$(ash "appops set $LIN_PKG $p allow 2>&1")
+    [[ -z "$r" ]] && ok "access $p" || echo "  — $p: not in this Android version"
+  done
+  ash "dumpsys deviceidle whitelist +$LIN_PKG" >/dev/null && ok "no battery restrictions (deviceidle)"
+  echo "The rest is manual on the panel (section 13 of the doorbell project): the «incoming calls» notification channel"
+  echo "→ «Pop on screen / urgent», show on the lock screen; Do Not Disturb off."
+}
+
+lin_push() { # lin_push <xml> — into Linphone on the panel via adb reverse: the file never leaves the ADB link
+  local f="$1" log pid url port rc i
+  connect_panel || return 1
+  lin_installed || return 1
+  log=$(mktemp)
+  python3 -I "$LIN_PY" serve "$f" --host 127.0.0.1 --timeout 90 > "$log" 2>/dev/null & pid=$!
+  for i in $(seq 1 50); do url=$(head -1 "$log" 2>/dev/null); [[ "$url" == http* ]] && break; sleep 0.1; done
+  if [[ "$url" != http* ]]; then err "Could not start serving the file"; kill "$pid" 2>/dev/null; rm -f "$log"; return 1; fi
+  port=${url##*:}; port=${port%%/*}
+  if ! adb -s "$SERIAL" reverse "tcp:$port" "tcp:$port" >/dev/null 2>&1; then
+    err "adb reverse failed"; kill "$pid" 2>/dev/null; rm -f "$log"; return 1
+  fi
+  ash "am start -a android.intent.action.VIEW -d 'linphone-config:$url' -p $LIN_PKG" >/dev/null
+  echo "Linphone on the panel is fetching the settings (up to 90 s)…"
+  wait "$pid"; rc=$?
+  adb -s "$SERIAL" reverse --remove "tcp:$port" >/dev/null 2>&1; rm -f "$log"
+  if (( rc == 0 )); then
+    ok "Linphone got the settings. In a few seconds the account should become «Connected»."
+    echo "Check: call this number from the phone or press the button on the door station."
+  else
+    err "Linphone did not fetch the file within 90 s."
+    echo "  Open Linphone on the panel (on first start accept the terms) and repeat 11 → 4."
+    echo "  If Linphone reports a provisioning error: Settings → Advanced → «Remote provisioning URL» — clear it."
+  fi
+  return $rc
+}
+
+lin_serve_lan() { # lin_serve_lan <xml> — a one-time link on the home network (for a phone), 5 minutes
+  local f="$1" ip log pid url
+  ip=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+  ip=$(ask "This PC's IP on the home network" "$ip"); [[ -n "$ip" ]] || return 1
+  log=$(mktemp)
+  python3 -I "$LIN_PY" serve "$f" --host "$ip" --timeout 300 > "$log" 2>/dev/null & pid=$!
+  for _ in $(seq 1 50); do url=$(head -1 "$log" 2>/dev/null); [[ "$url" == http* ]] && break; sleep 0.1; done
+  [[ "$url" == http* ]] || { err "Could not open a port on $ip"; kill "$pid" 2>/dev/null; rm -f "$log"; return 1; }
+  echo "One-time link (5 minutes, can be downloaded once):"
+  echo "  ${B}$url${N}"
+  if command -v qrencode >/dev/null; then qrencode -t ansiutf8 "$url"
+  else echo "  (QR code in the terminal: sudo pacman -S qrencode)"; fi
+  echo "In Linphone on the phone: setup assistant → «Remote provisioning» → the link or the QR code."
+  local port=${url##*:}; port=${port%%/*}
+  echo "If the phone cannot open the link, allow incoming connections to port $port in the PC firewall."
+  wait "$pid" && ok "The phone fetched the settings." || err "Nobody fetched the file within 5 minutes."
+  rm -f "$log"
+}
+
+lin_config() {
+  say "Linphone: SIP account config for calls from the Dahua door station"
+  LIN_PY="$SCRIPT_DIR/tools/linphone_cfg.py"
+  [[ -f "$LIN_PY" ]] || { err "$LIN_PY is missing — download the whole repository (the tools folder next to the script)."; return 1; }
+  need python3 "sudo pacman -S python" || return 1
+  local who user name srv port pass pass2 ring="" out extra=()
+  echo "  1) SMT156 panel (302)   2) Phone (301)   3) Another number (e.g. a second phone 303)"
+  who=$(ask "For whom" 1)
+  case "$who" in
+    1) user=302; name="SMT156 panel"; extra=(--panel) ;;
+    2) user=301; name="Phone" ;;
+    *) user=303; name="Phone 2" ;;
+  esac
+  user=$(ask "SIP number (as in pjsip_custom.conf)" "$user")
+  name=$(ask "Name in Linphone" "$name")
+  SIP_SERVER=$(ask "SIP server address (Asterisk on Home Assistant)" "${SIP_SERVER:-$(sed -E 's#^https?://##; s#[:/].*##' <<<"$HA_URL")}")
+  port=$(ask "SIP port" 5060)
+  save_conf
+  read -r -s -p "SIP account $user password (CHANGE_ME_… from pjsip_custom.conf; not written to disk): " pass; echo
+  read -r -s -p "Again: " pass2; echo
+  [[ -n "$pass" && "$pass" == "$pass2" ]] || { err "The password is empty or does not match"; return 1; }
+  [[ "$who" == 1 ]] && connect_panel && ring=$(ring_pick_panel)
+  out="$WORKDIR/linphone/linphone-$user.xml"; mkdir -p "$WORKDIR/linphone"; chmod 700 "$WORKDIR/linphone"
+  LINPHONE_PASS="$pass" python3 -I "$LIN_PY" make "$out" --server "$SIP_SERVER" --user "$user" --name "$name" \
+    --port "$port" ${ring:+--ring "$ring"} "${extra[@]}" >/dev/null || { pass=""; pass2=""; return 1; }
+  pass=""; pass2=""
+  ok "Linphone config: $out${ring:+ (melody $ring)}"
+  warn "The file holds the SIP password — do not publish it or put it into /config/www."
+  if [[ "$who" == 1 ]]; then
+    yes_no "Load it into Linphone on the panel now?" && lin_push "$out"
+  else
+    yes_no "Send it to the phone over Wi-Fi (one-time link and QR code)?" && lin_serve_lan "$out"
+  fi
+  return 0
+}
+
+menu_doorbell() {
+  echo "${B}11. Dahua doorbell: melodies and Linphone${N}"
+  echo "  Melodies:"
+  echo "  1) Upload a melody to the panel (Ringtones / Notifications / Alarms) — shown in the system sounds"
+  echo "  2) Melodies on the panel: list, default sound, delete"
+  echo "  3) Upload a melody to Home Assistant (doorbell ring, /media/doorbell_sounds)"
+  echo "  Linphone:"
+  echo "  4) Linphone config (panel 302 / phone 301) — create and load"
+  echo "  5) Install Linphone on the panel (F-Droid)"
+  echo "  6) Linphone permissions on the panel: above windows, notifications, microphone, battery"
+  echo "  7) Doorbell project folder${DAHUA_DIR:+ (now: $DAHUA_DIR)}"
+  echo "  0) Back"
+  case "$(ask "Choice" 1)" in
+    1) ring_upload ;;
+    2) ring_manage ;;
+    3) ring_to_ha ;;
+    4) lin_config ;;
+    5) connect_panel && { fdroid_install "$LIN_PKG" && lin_perms
+         echo "Open Linphone on the panel once and accept the terms, then 11 → 4."; } ;;
+    6) lin_perms ;;
+    7) dahua_dir && ok "Project: $DAHUA_DIR" ;;
+    *) return ;;
+  esac
+}
+
 main_menu() {
   load_conf
   while true; do
@@ -2851,10 +3145,11 @@ main_menu() {
     echo "  8) APK installation (files from the PC, F-Droid), app removal"
     echo "  9) HAOS and Panel Assistant configuration: download / upload"
     echo " 10) Home Assistant dashboards: download / upload / install"
+    echo " 11) Dahua doorbell: melodies and Linphone on the panel"
     echo "  c) Change connection      q) Quit"
     local c; read -r -p "Choice: " c || { echo; exit 0; }   # Ctrl+D — quit
     case "$c" in
-      1) menu_backup ;; 2) menu_rollback ;; 3) menu_flash ;; 4) menu_diag ;; 5) menu_readme ;; 6) menu_zigbee ;; 7) menu_bridge ;; 8) menu_apk ;; 9) menu_haconf ;; 10) menu_dash ;;
+      1) menu_backup ;; 2) menu_rollback ;; 3) menu_flash ;; 4) menu_diag ;; 5) menu_readme ;; 6) menu_zigbee ;; 7) menu_bridge ;; 8) menu_apk ;; 9) menu_haconf ;; 10) menu_dash ;; 11) menu_doorbell ;;
       c|C) SERIAL=""; LINK=""; ROOT=""; connect_panel ;;
       q|Q|0) exit 0 ;;
       *) warn "Unknown item" ;;
@@ -2874,6 +3169,7 @@ case "${1:-}" in
   readme)   load_conf; menu_readme ;;
   haconf)   load_conf; menu_haconf ;;
   dash)     load_conf; menu_dash ;;
+  doorbell) load_conf; menu_doorbell ;;
   -h|--help) awk 'NR>1 && /^set -uo/ {exit} NR>1' "$0" | sed 's/^# \{0,1\}//' ;;
   *)        main_menu ;;
 esac

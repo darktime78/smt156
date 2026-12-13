@@ -15,6 +15,7 @@ Sources: vendor documentation (`android13-Smart Home Interface Call.pdf`, the `s
 | `tools/rkunpack.py` | Rockchip firmware unpacker (the same one embedded in the script) |
 | `tools/ha-config.sh` | Download and upload the Home Assistant OS configuration over SSH without passwords — menu 9, section 5.5 |
 | `tools/ha_dash.py` | Home Assistant dashboards over the WebSocket API — menu 10, section 5.6 |
+| `tools/linphone_cfg.py` | Linphone config for a doorbell SIP account and a one-time hand-over to the panel/phone — menu 11, section 5.7 |
 | `bridge/panel_bridge.py`, `bridge/install-termux.sh` | MQTT bridge for Termux on the panel (relays, IO, IR, climate) and its installer — section 4.4 |
 | `i18n/smt156.en.tsv`, `tools/i18n.py` | Script translation: line catalog and the `smt156.sh` build |
 | `README.md`, `README.ru.md` | Documentation in English and Russian |
@@ -339,6 +340,7 @@ yay -S rkdeveloptool-git
 pipx install universal-silabs-flasher       # only for reflashing the Zigbee module
 pipx install bellows zigpy-cli              # Zigbee network info and backup (menu 6 → 5), optional
 sudo pacman -S --needed openssh git python-yaml   # menus 9 and 10 (HA configuration, dashboards)
+sudo pacman -S --needed qrencode                  # menu 11: QR code of the Linphone config for a phone, optional
 chmod +x smt156.sh smt156.ru.sh
 ./smt156.sh                                 # menu (English; with a Russian locale it opens smt156.ru.sh)
 ./smt156.sh --lang en diag                  # diagnostics right away, forced English
@@ -356,6 +358,7 @@ chmod +x smt156.sh smt156.ru.sh
 | 8. APK installation | Files from the PC (.apk, .apks/.xapk/.apkm, folder), F-Droid (Termux etc.), removal, list (section 5.4). |
 | 9. HAOS and Panel Assistant configuration | Download the HA and add-on configuration without passwords, put it into a git repository, upload changes back with a check and rollback; Panel Assistant settings on the panel: download, upload, roll back, full `.hpb` backup (section 5.5). |
 | 10. Dashboards | List, download to YAML, upload into an existing dashboard, install a new one from a file, the panel's home dashboard (section 5.6). |
+| 11. Dahua doorbell | Melodies to the panel (into the Android system sounds) and to Home Assistant, a Linphone config for the panel and phone loaded without publishing the password, Linphone install and permissions (section 5.7). |
 
 ### 5.1. Network vs USB backup — how complete are they
 
@@ -465,6 +468,26 @@ They use the Home Assistant WebSocket API (`tools/ha_dash.py`, standard Python o
 | 10 → 5 | The panel's home dashboard: the Panel Assistant «Home dashboard» entity (`text.…_home_dashboard`), value `address/view-path`, e.g. `dashboard-smt156/home` |
 
 YAML-mode dashboards (e.g. `dashboard-panel` from `configuration.yaml`) cannot be changed over WebSocket — they are configuration files: edit the file and upload it with item 9 → 2. A file with `!include` or `!secret` tags works only in YAML mode. Without the menu: `./smt156.sh dash`.
+
+### 5.7. Dahua doorbell: melodies and Linphone — menu 11
+
+The menu is made for the `dahua-vto2311-home-assistant` project (Dahua VTO2311R-WP door station, Asterisk on Home Assistant, Linphone on the panel and phone). Set the project folder once with item 11 → 7 — melodies then default to its `media/doorbell_sounds`.
+
+| Item | What it does |
+| --- | --- |
+| 11 → 1 | Copies a melody (or every one in a folder) to the panel into `/sdcard/Ringtones`, `Notifications` or `Alarms` and adds it to the Android media library — so it appears in the system sound list without a reboot. Cyrillic names and spaces are transliterated. A single melody can be made the default sound right away |
+| 11 → 2 | Your melodies on the panel (default sounds are marked): make one the ringtone, notification or alarm sound, delete |
+| 11 → 3 | Copies a melody to Home Assistant over SSH (settings from menu 9): to `/media/doorbell_sounds` (the bell on the Raspberry Pi speaker) and optionally to `/config/www/doorbell_sounds` (playback on the panel by link). Shows the line for `input_select.doorbell_chime` in `packages/doorbell.yaml` |
+| 11 → 4 | Creates a Linphone remote-provisioning XML for number 302 (panel), 301 (phone) or another: SIP server, port, password, G.711A/H.264 codecs like the door station, no STUN/ICE/SRTP, applied once. For the panel — a ringtone picked from the uploaded melodies and an always-running Linphone service. The password is typed hidden and not stored; the file `~/smt156/linphone/linphone-<number>.xml` gets mode 600 |
+| 11 → 5 | Installs Linphone (`org.linphone`) from F-Droid and grants its permissions |
+| 11 → 6 | Linphone permissions for a call above all windows: microphone, camera, notifications, «display over other apps», background work, no battery restrictions |
+| 11 → 7 | The doorbell project folder |
+
+**How the config reaches Linphone.** To the panel — via `adb reverse`: the script serves the file only on the PC's `127.0.0.1`, at a random path and once, and Linphone on the panel opens `linphone-config:http://127.0.0.1:…` (ADB carries it to the PC). The file never goes onto the network or into `/config/www`, where `/local/` is readable without login. To a phone — a one-time link on the home network for 5 minutes (plus a QR code if `qrencode` is installed): in Linphone on the phone open the assistant → «Remote provisioning». Linphone must be opened once and its terms accepted first.
+
+**Linphone ringtone.** Linphone plays the ringtone stored in its own settings (without one — the system ringtone). Item 11 → 4 writes the chosen melody into the config; you can change it later in Linphone too: Settings → Calls → Ringtone. Panel Assistant does not pick system sounds itself — a chime on the panel from Home Assistant is played by its media player (`media_player.play_media` with a `/local/doorbell_sounds/…` link).
+
+Without the menu: `./smt156.sh doorbell`.
 
 ## 6. Safety
 

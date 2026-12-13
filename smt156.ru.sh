@@ -13,6 +13,7 @@
 #   8) Установка APK — файлы с ПК (.apk/.apks/.xapk/.apkm, папка), F-Droid; удаление  (./smt156.sh apk файл.apk …)
 #   9) Конфигурация HAOS (SSH, без паролей) и Panel Assistant (настройки панели): скачать / загрузить / откатить
 #  10) Дашборды Home Assistant: скачать, загрузить, установить новый, домашний дашборд панели
+#  11) Домофон Dahua: мелодии на панель (системные звуки) и в HA, конфиг Linphone и его загрузка на панель
 #
 #  Зависимости:  sudo pacman -S --needed android-tools android-udev gptfdisk zstd pv mosquitto curl python-pipx
 #                pipx install universal-silabs-flasher  (прошивка Zigbee-модуля, меню 6)
@@ -23,7 +24,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="3.8"
+VERSION="3.9"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- язык интерфейса: --lang ru|en, SMT156_LANG или локаль системы ($LANG)
 THIS_LANG=ru
@@ -47,6 +48,7 @@ PANEL_IP=""
 HA_URL="http://homeassistant.local:8123"
 HA_SSH_HOST=""; HA_SSH_PORT=22; HA_SSH_USER=root; HA_SSH_KEY="$HOME/.ssh/haos_ed25519"   # SSH Home Assistant (меню 9)
 HA_GIT_DIR=""      # git-репозиторий с конфигурацией HA (меню 9)
+DAHUA_DIR=""; SIP_SERVER=""   # проект домофона и SIP-сервер Asterisk (меню 11)
 PA_PATTERN='paneld|panelassistant|panel_assistant|panel\.assistant'
 REMOVED=" "        # пакеты, удалённые в этом сеансе (не предлагать переустановку)
 mkdir -p "$WORKDIR"
@@ -80,6 +82,8 @@ HA_SSH_PORT="${HA_SSH_PORT}"
 HA_SSH_USER="${HA_SSH_USER}"
 HA_SSH_KEY="${HA_SSH_KEY}"
 HA_GIT_DIR="${HA_GIT_DIR}"
+DAHUA_DIR="${DAHUA_DIR}"
+SIP_SERVER="${SIP_SERVER}"
 EOF
 }
 
@@ -2836,6 +2840,296 @@ menu_dash() {
   esac
 }
 
+# =============================================================================
+#  11. ДОМОФОН DAHUA: МЕЛОДИИ И LINPHONE
+# =============================================================================
+LIN_PKG=org.linphone
+
+dahua_dir() { # папка проекта домофона (dahua-vto2311-home-assistant) → DAHUA_DIR
+  local d
+  d=$(ask "Папка проекта домофона (dahua-vto2311-home-assistant)" "${DAHUA_DIR:-$HOME/dahua-vto2311-home-assistant}")
+  d="${d/#\~/$HOME}"
+  [[ -d "$d/media/doorbell_sounds" || -d "$d/linphone" ]] || { err "В $d нет media/doorbell_sounds и linphone — это не тот проект"; return 1; }
+  DAHUA_DIR="$d"; save_conf
+}
+
+ring_sources() { # ring_sources <файл|папка> → список аудиофайлов (по одному в строке)
+  local s="$1"
+  if [[ -d "$s" ]]; then
+    find "$s" -maxdepth 1 -type f \( -iname '*.mp3' -o -iname '*.ogg' -o -iname '*.wav' -o -iname '*.m4a' \
+      -o -iname '*.flac' -o -iname '*.opus' -o -iname '*.aac' \) | sort
+  elif [[ -f "$s" ]]; then echo "$s"; fi
+}
+
+ring_name() { # безопасное имя файла: кириллица → латиница, остальное → «_» (только A-Z a-z 0-9 . _ -)
+  python3 -I -c 'import re,sys
+t=dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюя","a b v g d e e zh z i y k l m n o p r s t u f kh ts ch sh shch _ y _ e yu ya".split()))
+n=sys.argv[1].rsplit("/",1)[-1]
+n="".join(t.get(c.lower(),c).capitalize() if c.isupper() and c.lower() in t else t.get(c,c) for c in n)
+n=re.sub(r"[^A-Za-z0-9._-]+","_",n).replace("_.",".").strip("_")
+n="melody"+n if not n or n.startswith(".") else n
+print(re.sub(r"_+","_",n))' "$1"
+}
+
+ring_ask_src() { # спросить файл или папку мелодий (по умолчанию звуки проекта домофона)
+  local def=""
+  [[ -n "$DAHUA_DIR" && -d "$DAHUA_DIR/media/doorbell_sounds" ]] && def="$DAHUA_DIR/media/doorbell_sounds"
+  local s; s=$(ask "Файл мелодии или папка с мелодиями (mp3, ogg, wav, m4a, flac)" "$def"); echo "${s/#\~/$HOME}"
+}
+
+ring_query() { # ring_query <where> → строки «id|имя|папка» из медиатеки Android (внешняя память)
+  ash "content query --uri content://media/external/audio/media --projection _id:_display_name:relative_path --where \"$1\"" |
+    sed -n 's/^Row: [0-9]* _id=\([0-9]*\), _display_name=\(.*\), relative_path=\(.*\)$/\1|\2|\3/p'
+}
+
+ring_scan() { # ring_scan <имя> <папка> → content:// мелодии, когда медиатека её увидит
+  local n="$1" dir="$2" p="/storage/emulated/0/$2/$1" try id
+  for try in 0 1 2 3; do
+    case $try in
+      1) ash "cmd media_scanner scan-file '$p'" >/dev/null ;;
+      2) ash "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file://$p'" >/dev/null ;;
+      3) ash "content call --uri content://media --method scan_volume --arg external_primary" >/dev/null ;;
+    esac
+    for _ in 1 2 3 4; do
+      id=$(ring_query "_display_name='$n' AND relative_path='$dir/'" | head -1 | cut -d'|' -f1)
+      [[ -n "$id" ]] && { echo "content://media/external/audio/media/$id"; return 0; }
+      (( try == 0 )) && break
+      sleep 1
+    done
+  done
+  return 1
+}
+
+ring_set_default() { # ring_set_default <ringtone|notification_sound|alarm_alert> <uri>
+  ash "settings put system $1 '$2'" >/dev/null
+  [[ "$(ash "settings get system $1")" == "$2" ]] && ok "Android: $1 = $2" || err "Не удалось записать $1"
+}
+
+ring_upload() {
+  say "Мелодия на панель — в список системных звуков Android"
+  connect_panel || return 1
+  local src dir kind f n uri cnt=0 last="" files
+  src=$(ring_ask_src)
+  files=$(ring_sources "$src"); [[ -n "$files" ]] || { err "Нет аудиофайлов: $src"; return 1; }
+  echo "  1) Ringtones — мелодии вызова: рингтон Linphone, долгий звонок (рекомендуется для домофона)"
+  echo "  2) Notifications — звуки уведомлений, короткий сигнал"
+  echo "  3) Alarms — будильники и сирены"
+  case "$(ask "Папка на панели" 1)" in
+    2) dir=Notifications; kind=notification_sound ;;
+    3) dir=Alarms; kind=alarm_alert ;;
+    *) dir=Ringtones; kind=ringtone ;;
+  esac
+  ash "mkdir -p /sdcard/$dir" >/dev/null
+  while IFS= read -r f; do
+    n=$(ring_name "$f")
+    adb -s "$SERIAL" push "$f" "/sdcard/$dir/$n" >/dev/null 2>&1 || { err "$n: не удалось скопировать"; continue; }
+    if uri=$(ring_scan "$n" "$dir"); then ok "$dir/$n → $uri"; last="$uri"; cnt=$((cnt + 1))
+    else warn "$dir/$n скопирован, но медиатека его пока не видит — перезагрузите панель, после этого он появится."; fi
+  done <<<"$files"
+  (( cnt > 0 )) || return 0
+  if (( cnt == 1 )) && yes_no "Сделать её звуком Android по умолчанию ($kind)?"; then ring_set_default "$kind" "$last"; fi
+  echo "Рингтон Linphone: пункт 11 → 4 предложит выбрать мелодию при создании конфига,"
+  echo "или в Linphone на панели: Настройки → Вызовы → Мелодия звонка."
+}
+
+ring_manage() {
+  say "Мелодии на панели"
+  connect_panel || return 1
+  local rows i=0 id name rel mark sel act cur_r cur_n cur_a
+  rows=$(ring_query "relative_path IN ('Ringtones/','Notifications/','Alarms/')")
+  [[ -n "$rows" ]] || { warn "Своих мелодий в Ringtones / Notifications / Alarms нет — пункт 11 → 1."; return 0; }
+  cur_r=$(ash "settings get system ringtone"); cur_n=$(ash "settings get system notification_sound"); cur_a=$(ash "settings get system alarm_alert")
+  while IFS='|' read -r id name rel; do
+    i=$((i + 1)); mark=""
+    [[ "${cur_r%%\?*}" == */$id ]] && mark+=" [звонок]"
+    [[ "${cur_n%%\?*}" == */$id ]] && mark+=" [уведомления]"
+    [[ "${cur_a%%\?*}" == */$id ]] && mark+=" [будильник]"
+    printf '  %2d) %s%s%s\n' "$i" "$rel" "$name" "$mark"
+  done <<<"$rows"
+  sel=$(ask "Номер мелодии (пусто — выход)" "")
+  [[ "$sel" =~ ^[0-9]+$ ]] && (( sel >= 1 && sel <= i )) || return 0
+  IFS='|' read -r id name rel <<<"$(sed -n "${sel}p" <<<"$rows")"
+  echo "  1) Мелодия звонка по умолчанию   2) Звук уведомлений   3) Будильник   4) Удалить с панели"
+  act=$(ask "Действие" 1)
+  case "$act" in
+    1) ring_set_default ringtone "content://media/external/audio/media/$id" ;;
+    2) ring_set_default notification_sound "content://media/external/audio/media/$id" ;;
+    3) ring_set_default alarm_alert "content://media/external/audio/media/$id" ;;
+    4) yes_no "Удалить $rel$name?" && { ash "content delete --uri content://media/external/audio/media/$id" >/dev/null
+         ash "rm -f '/sdcard/$rel$name'" >/dev/null; ok "Удалено: $rel$name"; } ;;
+  esac
+}
+
+ring_pick_panel() { # выбрать мелодию на панели для Linphone → content:// (пусто — системная)
+  local rows i=0 id name rel sel
+  rows=$(ring_query "relative_path IN ('Ringtones/','Notifications/','Alarms/')")
+  [[ -n "$rows" ]] || return 0
+  echo "Мелодия звонка Linphone на панели:" >&2
+  echo "   0) системная мелодия звонка" >&2
+  while IFS='|' read -r id name rel; do i=$((i + 1)); printf '  %2d) %s%s\n' "$i" "$rel" "$name" >&2; done <<<"$rows"
+  sel=$(ask "Номер" 0)
+  [[ "$sel" =~ ^[0-9]+$ ]] && (( sel >= 1 && sel <= i )) || return 0
+  echo "content://media/external/audio/media/$(sed -n "${sel}p" <<<"$rows" | cut -d'|' -f1)"
+}
+
+ring_to_ha() {
+  say "Мелодия в Home Assistant — для звонка домофона (динамик Raspberry Pi) и для панели по ссылке"
+  local src files f n www=0 names=()
+  src=$(ring_ask_src)
+  files=$(ring_sources "$src"); [[ -n "$files" ]] || { err "Нет аудиофайлов: $src"; return 1; }
+  hacfg_target || return 1
+  yes_no "Также положить в /config/www/doorbell_sounds (панель проигрывает звонок по ссылке /local/…)?" && www=1
+  local sshc=(ssh -i "$HA_SSH_KEY" -p "$HA_SSH_PORT" -o BatchMode=yes -o ConnectTimeout=10 "$HA_SSH_USER@$HA_SSH_HOST")
+  while IFS= read -r f; do
+    n=$(ring_name "$f")
+    "${sshc[@]}" "mkdir -p /media/doorbell_sounds && cat > '/media/doorbell_sounds/$n'" < "$f" \
+      && ok "/media/doorbell_sounds/$n" || { err "$n: не удалось скопировать"; continue; }
+    (( www )) && "${sshc[@]}" "d=/homeassistant; [ -d \$d ] || d=/config; mkdir -p \$d/www/doorbell_sounds && cat > \$d/www/doorbell_sounds/'$n'" < "$f" \
+      && ok "/config/www/doorbell_sounds/$n"
+    names+=("$n")
+  done <<<"$files"
+  (( ${#names[@]} )) || return 1
+  echo
+  echo "Чтобы мелодию можно было выбрать на дашборде, добавьте её в packages/doorbell.yaml,"
+  echo "в список input_select.doorbell_chime → options (перед «random»), затем Инструменты разработчика → YAML → «Выпадающие списки»:"
+  printf '      - %s\n' "${names[@]}"
+  echo "Проверка: Медиа → Мои медиа → doorbell_sounds."
+}
+
+lin_installed() { # Linphone на панели? если нет — предложить поставить из F-Droid
+  ash "pm list packages $LIN_PKG" | grep -qx "package:$LIN_PKG" && return 0
+  warn "Linphone ($LIN_PKG) на панели не установлен."
+  yes_no "Установить из F-Droid?" || return 1
+  fdroid_install "$LIN_PKG" || return 1
+  lin_perms
+  warn "Откройте Linphone на панели один раз, примите условия и вернитесь сюда."; pause
+}
+
+lin_perms() {
+  say "Linphone на панели: права для вызова поверх всех окон"
+  connect_panel || return 1
+  ash "pm list packages $LIN_PKG" | grep -qx "package:$LIN_PKG" || { err "Linphone не установлен (пункт 11 → 5)"; return 1; }
+  local p r
+  for p in RECORD_AUDIO CAMERA POST_NOTIFICATIONS BLUETOOTH_CONNECT READ_PHONE_STATE; do
+    r=$(ash "pm grant $LIN_PKG android.permission.$p 2>&1")
+    [[ -z "$r" ]] && ok "разрешение $p" || echo "  — $p: не требуется этой версии"
+  done
+  for p in SYSTEM_ALERT_WINDOW USE_FULL_SCREEN_INTENT RUN_ANY_IN_BACKGROUND; do
+    r=$(ash "appops set $LIN_PKG $p allow 2>&1")
+    [[ -z "$r" ]] && ok "доступ $p" || echo "  — $p: нет в этой версии Android"
+  done
+  ash "dumpsys deviceidle whitelist +$LIN_PKG" >/dev/null && ok "без ограничений батареи (deviceidle)"
+  echo "Остальное — вручную на панели (раздел 13 проекта домофона): канал уведомлений «входящие вызовы»"
+  echo "→ «Всплывающие / срочные», показывать на заблокированном экране; «Не беспокоить» выключить."
+}
+
+lin_push() { # lin_push <xml> — в Linphone на панели через adb reverse: файл не выходит за пределы ADB
+  local f="$1" log pid url port rc i
+  connect_panel || return 1
+  lin_installed || return 1
+  log=$(mktemp)
+  python3 -I "$LIN_PY" serve "$f" --host 127.0.0.1 --timeout 90 > "$log" 2>/dev/null & pid=$!
+  for i in $(seq 1 50); do url=$(head -1 "$log" 2>/dev/null); [[ "$url" == http* ]] && break; sleep 0.1; done
+  if [[ "$url" != http* ]]; then err "Не удалось запустить раздачу файла"; kill "$pid" 2>/dev/null; rm -f "$log"; return 1; fi
+  port=${url##*:}; port=${port%%/*}
+  if ! adb -s "$SERIAL" reverse "tcp:$port" "tcp:$port" >/dev/null 2>&1; then
+    err "adb reverse не сработал"; kill "$pid" 2>/dev/null; rm -f "$log"; return 1
+  fi
+  ash "am start -a android.intent.action.VIEW -d 'linphone-config:$url' -p $LIN_PKG" >/dev/null
+  echo "Linphone на панели забирает настройки (до 90 с)…"
+  wait "$pid"; rc=$?
+  adb -s "$SERIAL" reverse --remove "tcp:$port" >/dev/null 2>&1; rm -f "$log"
+  if (( rc == 0 )); then
+    ok "Linphone получил настройки. Через несколько секунд аккаунт должен стать «Подключён»."
+    echo "Проверка: позвоните с телефона на этот номер или нажмите кнопку на вызывной панели."
+  else
+    err "Linphone не забрал файл за 90 с."
+    echo "  Откройте Linphone на панели (при первом запуске — примите условия) и повторите 11 → 4."
+    echo "  Если Linphone сообщит об ошибке настройки: Настройки → Дополнительно → «URL удалённой настройки» — очистите."
+  fi
+  return $rc
+}
+
+lin_serve_lan() { # lin_serve_lan <xml> — одноразовая ссылка в домашней сети (для телефона), 5 минут
+  local f="$1" ip log pid url
+  ip=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+  ip=$(ask "IP этого ПК в домашней сети" "$ip"); [[ -n "$ip" ]] || return 1
+  log=$(mktemp)
+  python3 -I "$LIN_PY" serve "$f" --host "$ip" --timeout 300 > "$log" 2>/dev/null & pid=$!
+  for _ in $(seq 1 50); do url=$(head -1 "$log" 2>/dev/null); [[ "$url" == http* ]] && break; sleep 0.1; done
+  [[ "$url" == http* ]] || { err "Не удалось открыть порт на $ip"; kill "$pid" 2>/dev/null; rm -f "$log"; return 1; }
+  echo "Одноразовая ссылка (5 минут, скачать можно один раз):"
+  echo "  ${B}$url${N}"
+  if command -v qrencode >/dev/null; then qrencode -t ansiutf8 "$url"
+  else echo "  (QR-код в терминале: sudo pacman -S qrencode)"; fi
+  echo "В Linphone на телефоне: помощник настройки → «Удалённая настройка» (Remote provisioning) → ссылка или QR-код."
+  local port=${url##*:}; port=${port%%/*}
+  echo "Если телефон не открывает ссылку — в брандмауэре ПК разрешите входящие на порт $port."
+  wait "$pid" && ok "Телефон забрал настройки." || err "За 5 минут файл никто не забрал."
+  rm -f "$log"
+}
+
+lin_config() {
+  say "Linphone: конфиг SIP-аккаунта для звонков с вызывной панели Dahua"
+  LIN_PY="$SCRIPT_DIR/tools/linphone_cfg.py"
+  [[ -f "$LIN_PY" ]] || { err "Нет $LIN_PY — скачайте весь репозиторий (папка tools рядом со скриптом)."; return 1; }
+  need python3 "sudo pacman -S python" || return 1
+  local who user name srv port pass pass2 ring="" out extra=()
+  echo "  1) Панель SMT156 (302)   2) Телефон (301)   3) Другой номер (например, второй телефон 303)"
+  who=$(ask "Для кого" 1)
+  case "$who" in
+    1) user=302; name="SMT156 panel"; extra=(--panel) ;;
+    2) user=301; name="Phone" ;;
+    *) user=303; name="Phone 2" ;;
+  esac
+  user=$(ask "Номер SIP (как в pjsip_custom.conf)" "$user")
+  name=$(ask "Имя в Linphone" "$name")
+  SIP_SERVER=$(ask "Адрес SIP-сервера (Asterisk на Home Assistant)" "${SIP_SERVER:-$(sed -E 's#^https?://##; s#[:/].*##' <<<"$HA_URL")}")
+  port=$(ask "Порт SIP" 5060)
+  save_conf
+  read -r -s -p "Пароль SIP-аккаунта $user (CHANGE_ME_… из pjsip_custom.conf; на диск не сохраняется): " pass; echo
+  read -r -s -p "Ещё раз: " pass2; echo
+  [[ -n "$pass" && "$pass" == "$pass2" ]] || { err "Пароль пустой или не совпал"; return 1; }
+  [[ "$who" == 1 ]] && connect_panel && ring=$(ring_pick_panel)
+  out="$WORKDIR/linphone/linphone-$user.xml"; mkdir -p "$WORKDIR/linphone"; chmod 700 "$WORKDIR/linphone"
+  LINPHONE_PASS="$pass" python3 -I "$LIN_PY" make "$out" --server "$SIP_SERVER" --user "$user" --name "$name" \
+    --port "$port" ${ring:+--ring "$ring"} "${extra[@]}" >/dev/null || { pass=""; pass2=""; return 1; }
+  pass=""; pass2=""
+  ok "Конфиг Linphone: $out${ring:+ (мелодия $ring)}"
+  warn "В файле пароль SIP — не публикуйте и не кладите в /config/www."
+  if [[ "$who" == 1 ]]; then
+    yes_no "Загрузить его в Linphone на панели сейчас?" && lin_push "$out"
+  else
+    yes_no "Передать на телефон по Wi-Fi (одноразовая ссылка и QR-код)?" && lin_serve_lan "$out"
+  fi
+  return 0
+}
+
+menu_doorbell() {
+  echo "${B}11. Домофон Dahua: мелодии и Linphone${N}"
+  echo "  Мелодии:"
+  echo "  1) Загрузить мелодию на панель (Ringtones / Notifications / Alarms) — видна в системных звуках"
+  echo "  2) Мелодии на панели: список, звук по умолчанию, удалить"
+  echo "  3) Загрузить мелодию в Home Assistant (звонок домофона, /media/doorbell_sounds)"
+  echo "  Linphone:"
+  echo "  4) Конфиг Linphone (панель 302 / телефон 301) — создать и загрузить"
+  echo "  5) Установить Linphone на панель (F-Droid)"
+  echo "  6) Права Linphone на панели: поверх окон, уведомления, микрофон, батарея"
+  echo "  7) Папка проекта домофона${DAHUA_DIR:+ (сейчас: $DAHUA_DIR)}"
+  echo "  0) Назад"
+  case "$(ask "Выбор" 1)" in
+    1) ring_upload ;;
+    2) ring_manage ;;
+    3) ring_to_ha ;;
+    4) lin_config ;;
+    5) connect_panel && { fdroid_install "$LIN_PKG" && lin_perms
+         echo "Откройте Linphone на панели один раз и примите условия, затем 11 → 4."; } ;;
+    6) lin_perms ;;
+    7) dahua_dir && ok "Проект: $DAHUA_DIR" ;;
+    *) return ;;
+  esac
+}
+
 main_menu() {
   load_conf
   while true; do
@@ -2851,10 +3145,11 @@ main_menu() {
     echo "  8) Установка APK (файлы с ПК, F-Droid), удаление приложений"
     echo "  9) Конфигурация HAOS и Panel Assistant: скачать / загрузить"
     echo " 10) Дашборды Home Assistant: скачать / загрузить / установить"
+    echo " 11) Домофон Dahua: мелодии и Linphone на панели"
     echo "  c) Сменить подключение      q) Выход"
     local c; read -r -p "Выбор: " c || { echo; exit 0; }   # Ctrl+D — выход
     case "$c" in
-      1) menu_backup ;; 2) menu_rollback ;; 3) menu_flash ;; 4) menu_diag ;; 5) menu_readme ;; 6) menu_zigbee ;; 7) menu_bridge ;; 8) menu_apk ;; 9) menu_haconf ;; 10) menu_dash ;;
+      1) menu_backup ;; 2) menu_rollback ;; 3) menu_flash ;; 4) menu_diag ;; 5) menu_readme ;; 6) menu_zigbee ;; 7) menu_bridge ;; 8) menu_apk ;; 9) menu_haconf ;; 10) menu_dash ;; 11) menu_doorbell ;;
       c|C) SERIAL=""; LINK=""; ROOT=""; connect_panel ;;
       q|Q|0) exit 0 ;;
       *) warn "Неизвестный пункт" ;;
@@ -2874,6 +3169,7 @@ case "${1:-}" in
   readme)   load_conf; menu_readme ;;
   haconf)   load_conf; menu_haconf ;;
   dash)     load_conf; menu_dash ;;
+  doorbell) load_conf; menu_doorbell ;;
   -h|--help) awk 'NR>1 && /^set -uo/ {exit} NR>1' "$0" | sed 's/^# \{0,1\}//' ;;
   *)        main_menu ;;
 esac
