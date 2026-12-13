@@ -16,6 +16,9 @@ Sources: vendor documentation (`android13-Smart Home Interface Call.pdf`, the `s
 | `tools/ha-config.sh` | Download and upload the Home Assistant OS configuration over SSH without passwords — menu 9, section 5.5 |
 | `tools/ha_dash.py` | Home Assistant dashboards over the WebSocket API — menu 10, section 5.6 |
 | `tools/linphone_cfg.py` | Linphone config for a doorbell SIP account and a one-time hand-over to the panel/phone — menu 11, section 5.7 |
+| `bridge/cpp/panel_bridge.cpp` | The same bridge in C++ (native, built on the panel in Termux) — section 4.4 |
+| `tools/zigbee-fw.sh` | Which firmware the Zigbee module runs, update to EmberZNet 7.4.x and Zigbee2MQTT settings — section 4.3.1 |
+| `upstream/panel-assistant/` | A patch for Panel Assistant (SMT156 relays in the app itself), issue and pull-request text, `apply.sh` |
 | `bridge/panel_bridge.py`, `bridge/install-termux.sh` | MQTT bridge for Termux on the panel (relays, IO, IR, climate) and its installer — section 4.4 |
 | `i18n/smt156.en.tsv`, `tools/i18n.py` | Script translation: line catalog and the `smt156.sh` build |
 | `README.md`, `README.ru.md` | Documentation in English and Russian |
@@ -149,7 +152,7 @@ In the vendor example the gateway EUI is `38398FFFFEBF0FA8`, the device `60A423F
 | RGB light | Works (`/dev/ledjni`) |
 | Proximity and light sensors | Confirmed |
 | Temperature/humidity | Optional, not verified on hardware |
-| Relays | Not in the SMT156 profile yet → WallPanelControl or the `bridge/panel_bridge.py` bridge |
+| Relays | Not in the SMT156 profile yet → the `bridge/panel_bridge.py` bridge; a patch for Panel Assistant — `upstream/panel-assistant/` |
 | Voice (mic/speaker) | Enable manually: Configure → Voice |
 | WebView | Google WebView, no replacement needed |
 
@@ -289,6 +292,31 @@ Disable the ZHA integration in HA before flashing, otherwise it will reconnect i
 
 The safest order: item 5 (backup and profile) → photograph the radio module marking → item 7 or 9 (comparison) → build an `ncp-uart-sw` for this module → an SWD dump if possible → item 6. To move the network to the new firmware, restore `zigbee-network-backup.json` (ZHA does this when migrating the radio).
 
+### 4.3.1. Which firmware the module runs and moving to 7.4.x for Zigbee2MQTT — `tools/zigbee-fw.sh`
+
+A standalone script working through the same bridge (menu 6, port 6638); it needs `pipx install universal-silabs-flasher zigpy-cli bellows`.
+
+```bash
+./tools/zigbee-fw.sh --host 192.168.1.50 info        # what runs: EmberZNet, EZSP, application type
+./tools/zigbee-fw.sh backup                          # network backup (network key! — never publish)
+./tools/zigbee-fw.sh check ncp-uart-sw-7.4.5….gbl    # is the image suitable: type, flow control, speed, version, board
+./tools/zigbee-fw.sh flash ncp-uart-sw-7.4.5….gbl    # fresh backup → YES → write → version check
+./tools/zigbee-fw.sh restore                         # put the network back if it is gone after the flash
+./tools/zigbee-fw.sh z2m                             # Zigbee2MQTT settings (ember over TCP) with the network from the backup
+```
+
+**Where «6.10.3» comes from when the supplier says «3.0».** 6.10.3 is the firmware version — the Silicon Labs EmberZNet stack — reported by the module itself over EZSP (`info` shows «EmberZNet 6.10.3.0 build 297», EZSP v8). The supplier's «3.0» is almost certainly Zigbee 3.0, the standard's version: any EFR32MG21 with this firmware is «Zigbee 3.0».
+
+**What Zigbee2MQTT needs.** The `ember` adapter works only with EmberZNet 7.4.x (EZSP 13) or newer. With 6.10.3 the module works in ZHA and in Zigbee2MQTT's deprecated `ezsp` adapter, kept only for older firmware. For `ember` the module has to be flashed.
+
+**Where to get 7.4.x for this module.** An `ncp-uart-sw` build (software flow control, 115200) made for the panel's module is needed. Ready images for the Sonoff ZBDongle-E, SkyConnect, SLZB and others are built for their boards and can cut the link to the module (section 4.3). Options:
+1. ask the supplier for EmberZNet 7.4.x `ncp-uart-sw` 115200 for this module — the safest;
+2. build it yourself with silabs-firmware-builder (NabuCasa/darkxst, Docker) from a manifest for the module: the chip/module marking and the UART pins (TX/RX) are needed — from the module's documentation or an SWD dump.
+
+`check` refuses non-coordinator images and warns about `ncp-uart-hw`, speeds other than 115200, versions below 7.4 and other boards' names. `flash` does not write without a fresh network backup.
+
+**Moving from ZHA to Zigbee2MQTT.** `z2m` writes a settings file (mode 600) with the `serial` block (`tcp://IP:6638`, `adapter: ember`, `rtscts: false`) and the `advanced` block (channel, PAN ID, extended PAN ID, network key — from the backup). The network is the same, so devices stay in it and Zigbee2MQTT adds them as they talk; power cycle mains devices, press the button on battery ones. Watch the log on the first start: if Zigbee2MQTT says the network does not match and forms a new one — stop it and run `restore`.
+
 ### 4.4. The `panel_bridge` bridge: relays, IO, IR remote and climate in Home Assistant
 
 `bridge/panel_bridge.py` runs in Termux on the panel and publishes the hardware over MQTT with Home Assistant discovery: switches «Rele 1/2», IO-1/IO-2 lines (dry-contact sensors or switches), IR remote codes and, optionally, temperature and humidity.
@@ -310,6 +338,10 @@ The safest order: item 5 (backup and profile) → photograph the radio module ma
 4. With root the script waits for the start and shows the log; with `mosquitto_sub` it checks `panel/<id>/status = online`.
 
 **Manually** (without the script): copy `panel_bridge.py`, `install-termux.sh` and your `panel_bridge.json` to `/sdcard/panel_bridge/`, run `termux-setup-storage` in Termux, then `bash /sdcard/panel_bridge/install-termux.sh`. Settings can also be set at the top of `panel_bridge.py`.
+
+**C++ variant (temporary, until the relays are in Panel Assistant itself).** `bridge/cpp/panel_bridge.cpp` is the same bridge without Python: its own small MQTT 3.1.1 client and JSON reader, libc only. Settings files, MQTT topics and HA entities are the same, so the variants replace each other. About 2 MB of memory instead of ~25 MB; no Python or paho-mqtt. It is built on the panel itself: the installer puts `clang` into Termux (once) and compiles `~/panel_bridge/panel_bridge`; autostart is the same Termux:Boot. Choose it with the question in item 7 → 1, switch back and forth in 7 → 5 (the variant is kept in `~/panel_bridge/variant`). By hand: `bash /sdcard/panel_bridge/install-termux.sh --cpp` (or `--python`). On the PC the bridge is tested against a mock MQTT broker and faked hardware (gcc and clang, with ThreadSanitizer and UBSan); not yet on the panel.
+
+To have the relays right in Panel Assistant, `upstream/panel-assistant/` holds a patch for the app, the issue text and the pull-request description — see the README there.
 
 ```json
 {"BROKER": "192.168.1.10", "PORT": 1883, "USER": "panel", "PASSWORD": "…",

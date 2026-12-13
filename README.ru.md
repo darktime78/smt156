@@ -17,6 +17,9 @@
 | `tools/ha_dash.py` | Дашборды Home Assistant через WebSocket API — меню 10, раздел 5.6 |
 | `tools/linphone_cfg.py` | Конфиг Linphone для SIP-аккаунта домофона и одноразовая раздача его на панель/телефон — меню 11, раздел 5.7 |
 | `bridge/panel_bridge.py`, `bridge/install-termux.sh` | MQTT-мост для Termux на панели (реле, IO, ИК, климат) и его установщик — раздел 4.4 |
+| `bridge/cpp/panel_bridge.cpp` | Тот же мост на C++ (нативный, собирается на панели в Termux) — раздел 4.4 |
+| `tools/zigbee-fw.sh` | Какая прошивка в Zigbee-модуле, обновление до EmberZNet 7.4.x и настройки Zigbee2MQTT — раздел 4.3.1 |
+| `upstream/panel-assistant/` | Патч для Panel Assistant (реле SMT156 в самом приложении), текст issue и pull request, `apply.sh` |
 | `i18n/smt156.en.tsv`, `tools/i18n.py` | Перевод скрипта: каталог строк и сборка `smt156.sh` |
 | `README.ru.md`, `README.md` | Документация на русском и английском |
 
@@ -149,7 +152,7 @@ adb shell getevent -p /dev/input/event5 # текущее значение оси
 | RGB-подсветка | Работает (`/dev/ledjni`) |
 | Датчики приближения и освещённости | Подтверждены |
 | Температура/влажность | Опционально, не проверено на железе |
-| Реле | В профиле SMT156 пока нет → WallPanelControl или мост `bridge/panel_bridge.py` |
+| Реле | В профиле SMT156 пока нет → мост `bridge/panel_bridge.py`; патч для Panel Assistant — `upstream/panel-assistant/` |
 | Голос (микрофон/динамик) | Включается вручную: Configure → Voice |
 | WebView | Google WebView, замена не нужна |
 
@@ -289,6 +292,31 @@ openocd -f interface/cmsis-dap.cfg -f target/efm32s2.cfg -c "init; dump_image ef
 
 Самый безопасный порядок: пункт 5 (бэкап и профиль) → сфотографировать маркировку радиомодуля → пункт 7 или 9 (сравнение) → собрать `ncp-uart-sw` под этот модуль → по возможности дамп SWD → пункт 6. Перенос сети на новую прошивку: восстановите `zigbee-network-backup.json` (ZHA делает это при миграции радиомодуля).
 
+### 4.3.1. Какая прошивка в модуле и как перейти на 7.4.x для Zigbee2MQTT — `tools/zigbee-fw.sh`
+
+Отдельный скрипт, работает через тот же мост (меню 6, порт 6638); нужны `pipx install universal-silabs-flasher zigpy-cli bellows`.
+
+```bash
+./tools/zigbee-fw.sh --host 192.168.1.50 info        # что стоит: EmberZNet, EZSP, тип приложения
+./tools/zigbee-fw.sh backup                          # копия сети (ключ сети! — не публикуйте)
+./tools/zigbee-fw.sh check ncp-uart-sw-7.4.5….gbl    # подходит ли образ: тип, поток, скорость, версия, плата
+./tools/zigbee-fw.sh flash ncp-uart-sw-7.4.5….gbl    # свежая копия → YES → запись → проверка версии
+./tools/zigbee-fw.sh restore                         # вернуть сеть в модуль, если после прошивки её нет
+./tools/zigbee-fw.sh z2m                             # настройки Zigbee2MQTT (ember по TCP) с сетью из копии
+```
+
+**Откуда «6.10.3», если поставщик пишет «3.0».** 6.10.3 — версия прошивки, стека Silicon Labs EmberZNet; её сообщает сам модуль по протоколу EZSP (`info` показывает «EmberZNet 6.10.3.0 build 297», EZSP v8). «3.0» у поставщика — почти наверняка Zigbee 3.0, версия стандарта: любой EFR32MG21 с такой прошивкой — «Zigbee 3.0».
+
+**Что нужно Zigbee2MQTT.** Адаптер `ember` работает только с EmberZNet 7.4.x (EZSP 13) и новее. С 6.10.3 модуль работает в ZHA и в устаревшем адаптере Zigbee2MQTT `ezsp`, который оставлен только для старых прошивок. Для `ember` модуль нужно прошить.
+
+**Где взять 7.4.x для этого модуля.** Нужна сборка `ncp-uart-sw` (программное управление потоком, 115200) именно под модуль панели. Готовые образы для Sonoff ZBDongle-E, SkyConnect, SLZB и других собраны под их платы и могут «убить» связь с модулем (раздел 4.3). Варианты:
+1. попросить у поставщика EmberZNet 7.4.x `ncp-uart-sw` 115200 для этого модуля — самый безопасный;
+2. собрать самому в silabs-firmware-builder (NabuCasa/darkxst, Docker) по манифесту под модуль: нужны маркировка чипа/модуля и выводы UART (TX/RX) — из документации модуля или из дампа SWD.
+
+`check` отказывает образам не для координатора и предупреждает о `ncp-uart-hw`, скорости не 115200, версии ниже 7.4 и именах других плат. `flash` без свежей копии сети не прошивает.
+
+**Переход с ZHA на Zigbee2MQTT.** `z2m` пишет файл настроек (права 600) с блоками `serial` (`tcp://IP:6638`, `adapter: ember`, `rtscts: false`) и `advanced` (канал, PAN ID, расширенный PAN ID, ключ сети — из копии). Сеть та же, поэтому устройства остаются в ней, а Zigbee2MQTT добавляет их по мере выхода на связь; устройства от сети — передёрните питание, на батарейках — нажмите кнопку. При первом запуске смотрите журнал: если Zigbee2MQTT пишет, что сеть не совпадает, и создаёт новую — остановите его и выполните `restore`.
+
 ### 4.4. Мост `panel_bridge`: реле, IO, ИК-пульт и климат в Home Assistant
 
 `bridge/panel_bridge.py` работает в Termux на панели и публикует оборудование в MQTT с автообнаружением Home Assistant: переключатели «Rele 1/2», линии IO-1/IO-2 (датчики сухого контакта или выключатели), коды ИК-пульта и, по желанию, температуру и влажность.
@@ -310,6 +338,10 @@ openocd -f interface/cmsis-dap.cfg -f target/efm32s2.cfg -c "init; dump_image ef
 4. При наличии root скрипт ждёт запуска и показывает лог; при наличии `mosquitto_sub` проверяет статус `panel/<id>/status = online`.
 
 **Вручную** (без скрипта): скопируйте `panel_bridge.py`, `install-termux.sh` и свой `panel_bridge.json` в `/sdcard/panel_bridge/`, в Termux выполните `termux-setup-storage`, затем `bash /sdcard/panel_bridge/install-termux.sh`. Настройки можно задать и прямо в начале `panel_bridge.py`.
+
+**Вариант на C++ (временный, до реле в самом Panel Assistant).** `bridge/cpp/panel_bridge.cpp` — тот же мост без Python: свой небольшой клиент MQTT 3.1.1 и чтение JSON, только libc. Файлы настроек, топики MQTT и сущности в HA те же, поэтому варианты взаимозаменяемы. Памяти ~2 МБ вместо ~25 МБ, Python и paho-mqtt не нужны. Собирается на самой панели: установщик ставит в Termux `clang` (один раз) и компилирует `~/panel_bridge/panel_bridge`; автозапуск — тот же Termux:Boot. Выбор — вопросом в пункте 7 → 1, переключение туда и обратно — в 7 → 5 (вариант запоминается в `~/panel_bridge/variant`). Вручную: `bash /sdcard/panel_bridge/install-termux.sh --cpp` (или `--python`). На ПК мост проверен с имитацией MQTT-брокера и оборудования (gcc и clang, с ThreadSanitizer и UBSan); на панели — пока нет.
+
+Чтобы реле были прямо в Panel Assistant, в `upstream/panel-assistant/` лежит патч для приложения, текст issue и описание pull request — см. README там.
 
 ```json
 {"BROKER": "192.168.1.10", "PORT": 1883, "USER": "panel", "PASSWORD": "…",

@@ -24,7 +24,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="3.10"
+VERSION="3.11"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- язык интерфейса: --lang ru|en, SMT156_LANG или локаль системы ($LANG)
 THIS_LANG=ru
@@ -2014,7 +2014,7 @@ BRIDGE_MIN="3.7"     # версия моста, которую ждёт эта �
 bridge_src() { # найти файлы моста рядом со скриптом и проверить их версию
   local d v
   for d in "$SCRIPT_DIR/bridge" "$SCRIPT_DIR" "$WORKDIR/bridge"; do
-    [[ -f "$d/panel_bridge.py" && -f "$d/install-termux.sh" ]] || continue
+    [[ -f "$d/panel_bridge.py" && -f "$d/install-termux.sh" && -f "$d/cpp/panel_bridge.cpp" ]] || continue
     v=$(grep -m1 -oE '^VERSION = "[0-9.]+' "$d/panel_bridge.py" | grep -oE '[0-9.]+$')
     if [[ -z "$v" ]] || ! ver_ge "$v" "$BRIDGE_MIN"; then
       warn "В $d старая версия моста (${v:-до 3.2}), нужна $BRIDGE_MIN — обновите репозиторий целиком (git pull или новый архив)," >&2
@@ -2101,6 +2101,7 @@ EOF
   iomode=$(ask "Линии IO-1/IO-2: input — датчик (сухой контакт), output — выключатель" "input")
   yes_no "Передавать коды ИК-пульта в HA?" && ir=true || ir=false
   yes_no "Передавать температуру и влажность (только если Panel Assistant их не даёт)?" && clim=true || clim=false
+  local variant; variant=$(bridge_variant_ask python)
 
   local tmp; tmp=$(mktemp -d)
   python3 -I - "$tmp/panel_bridge.json" "$broker" "$user" "$pass" "$node" "$name" "$iomode" "$ir" "$clim" <<'PYJ'
@@ -2112,7 +2113,7 @@ json.dump({"BROKER": broker, "PORT": 1883, "USER": user, "PASSWORD": pw, "NODE":
 PYJ
   bridge_link_json "$tmp/panel_bridge.link.json"
   a shell mkdir -p /sdcard/panel_bridge >/dev/null
-  a push "$src/panel_bridge.py" "$src/install-termux.sh" "$tmp/panel_bridge.json" "$tmp/panel_bridge.link.json" /sdcard/panel_bridge/ >/dev/null \
+  a push "$src/panel_bridge.py" "$src/cpp/panel_bridge.cpp" "$src/install-termux.sh" "$tmp/panel_bridge.json" "$tmp/panel_bridge.link.json" /sdcard/panel_bridge/ >/dev/null \
     && ok "Файлы скопированы в /sdcard/panel_bridge/" || { rm -rf "$tmp"; err "adb push не удался"; return 1; }
   rm -rf "$tmp"
   ash pm grant com.termux android.permission.READ_EXTERNAL_STORAGE  >/dev/null 2>&1
@@ -2124,9 +2125,9 @@ PYJ
   say "Запускаю установку в Termux на панели"
   ash input keyevent 224 >/dev/null 2>&1                              # разбудить экран
   ash am start -n com.termux/.app.TermuxActivity >/dev/null 2>&1; sleep 4
-  ash input text 'bash%s/sdcard/panel_bridge/install-termux.sh'; ash input keyevent 66
-  echo "  На экране панели идёт установка (Python, paho-mqtt) — 2–5 минут. Если команда не напечаталась,"
-  echo "  наберите в Termux вручную: bash /sdcard/panel_bridge/install-termux.sh"
+  ash input text "bash%s/sdcard/panel_bridge/install-termux.sh%s--$variant"; ash input keyevent 66
+  echo "  На экране панели идёт установка ($([[ $variant == cpp ]] && echo "clang и сборка C++" || echo "Python, paho-mqtt")) — 2–5 минут. Если команда не напечаталась,"
+  echo "  наберите в Termux вручную: bash /sdcard/panel_bridge/install-termux.sh --$variant"
   if [[ "$ROOT" != none ]]; then
     local i
     for i in $(seq 1 60); do
@@ -2148,20 +2149,36 @@ PYJ
 EOF
 }
 
-bridge_update() { # обновить только panel_bridge.py, настройки на панели остаются
+bridge_variant_ask() { # bridge_variant_ask <python|keep> — Python или C++ → вывод: python, cpp или keep
+  local def=1
+  echo "Вариант моста:" >&2
+  if [[ "$1" == keep ]]; then
+    echo "  1) оставить установленный   2) Python   3) C++ (нативный)" >&2
+    case "$(ask "Выбор" 1)" in 2) echo python ;; 3) echo cpp ;; *) echo keep ;; esac
+    return
+  fi
+  echo "  1) Python — проще править прямо на панели; ставит Python и paho-mqtt (~150 МБ), ~25 МБ памяти" >&2
+  echo "  2) C++ — нативный, ~2 МБ памяти; собирается на панели компилятором clang из Termux (временно," >&2
+  echo "     пока реле нет в самом Panel Assistant). Настройки и сущности в HA те же." >&2
+  case "$(ask "Выбор" "$def")" in 2) echo cpp ;; *) echo python ;; esac
+}
+
+bridge_update() { # обновить мост (Python или C++), настройки на панели остаются
   local src; src=$(bridge_src) || { err "Нет bridge/panel_bridge.py рядом со скриптом — скачайте репозиторий целиком."; return 1; }
   connect_panel || return
   detect_root
-  local tmp; tmp=$(mktemp -d)
+  local tmp variant flag=""; tmp=$(mktemp -d)
   bridge_link_json "$tmp/panel_bridge.link.json"
+  variant=$(bridge_variant_ask keep)
+  [[ "$variant" != keep ]] && flag="--$variant"
   a shell mkdir -p /sdcard/panel_bridge >/dev/null
-  a push "$src/panel_bridge.py" "$src/install-termux.sh" "$tmp/panel_bridge.link.json" /sdcard/panel_bridge/ >/dev/null || { rm -rf "$tmp"; err "adb push не удался"; return 1; }
+  a push "$src/panel_bridge.py" "$src/cpp/panel_bridge.cpp" "$src/install-termux.sh" "$tmp/panel_bridge.link.json" /sdcard/panel_bridge/ >/dev/null || { rm -rf "$tmp"; err "adb push не удался"; return 1; }
   rm -rf "$tmp"
   ash input keyevent 224 >/dev/null 2>&1
   ash am start -n com.termux/.app.TermuxActivity >/dev/null 2>&1; sleep 4
-  ash input text 'bash%s/sdcard/panel_bridge/install-termux.sh%s--update'; ash input keyevent 66
+  ash input text "bash%s/sdcard/panel_bridge/install-termux.sh%s--update${flag:+%s$flag}"; ash input keyevent 66
   ok "Обновление запущено в Termux на панели (настройки и пароль не меняются)"
-  echo "  Если команда не напечаталась, наберите в Termux: bash /sdcard/panel_bridge/install-termux.sh --update"
+  echo "  Если команда не напечаталась, наберите в Termux: bash /sdcard/panel_bridge/install-termux.sh --update${flag:+ $flag}"
   sleep 15; [[ "$ROOT" != none ]] && bridge_status
 }
 
@@ -2169,9 +2186,10 @@ bridge_status() {
   connect_panel || return
   detect_root
   [[ "$ROOT" != none ]] || { warn "Без root лог Termux не прочитать: откройте Termux → cat ~/panel_bridge/panel_bridge.log"; return; }
-  echo "Процесс: $(ash 'ps -A -o PID,ARGS' | grep '[p]anel_bridge.py' | sed 's/^ *//' | head -2 | tr '\n' ';')"
+  echo "Процесс: $(ash 'ps -A -o PID,ARGS' | grep -E '[p]anel_bridge\.py|[.]/panel_bridge$' | sed 's/^ *//' | head -2 | tr '\n' ';')"
+  echo "Вариант: $(rsh "cat $TERMUX_HOME/panel_bridge/variant 2>/dev/null" || true)"
   echo "Автозапуск: $(rsh "ls $TERMUX_HOME/.termux/boot/panel_bridge.sh 2>/dev/null" | grep -q boot && echo есть || echo нет)"
-  echo "Версия на панели: $(rsh "grep -m1 -o '^VERSION = \"[0-9.]*' $TERMUX_HOME/panel_bridge/panel_bridge.py 2>/dev/null" | grep -o '[0-9.]*$' || echo 'старше 3.2')"
+  echo "Версия на панели: $(rsh "if [ \"\$(cat $TERMUX_HOME/panel_bridge/variant 2>/dev/null)\" = cpp ]; then $TERMUX_HOME/panel_bridge/panel_bridge --version; else grep -m1 -o '^VERSION = \"[0-9.]*' $TERMUX_HOME/panel_bridge/panel_bridge.py; fi 2>/dev/null" | grep -o '[0-9.]*\( (C++)\)\?$' || echo 'старше 3.2')"
   echo "Доп. настройки (panel_bridge.link.json): $(rsh "cat $TERMUX_HOME/panel_bridge/panel_bridge.link.json 2>/dev/null" || true)"
   echo "Лог после последнего запуска:"
   rsh "f=$TERMUX_HOME/panel_bridge/panel_bridge.log; n=\$(grep -n '^=====' \$f 2>/dev/null | tail -1 | cut -d: -f1); tail -n +\${n:-1} \$f 2>/dev/null | tail -n 25" | sed 's/^/    /'
@@ -2182,10 +2200,10 @@ bridge_remove() {
   detect_root
   confirm_word "Удалить мост panel_bridge с панели (сущности в HA станут недоступны)?" || return
   if [[ "$ROOT" != none ]]; then
-    rsh "pkill -f panel_bridge.py; rm -rf $TERMUX_HOME/panel_bridge $TERMUX_HOME/.termux/boot/panel_bridge.sh"
+    rsh "pkill -f 'while true; do .*panel_bridge'; pkill -f panel_bridge.py; pkill -x panel_bridge; rm -rf $TERMUX_HOME/panel_bridge $TERMUX_HOME/.termux/boot/panel_bridge.sh"
     ok "Мост удалён. В HA удалите устройство в интеграции MQTT."
   else
-    echo "В Termux выполните: pkill -f panel_bridge.py; rm -rf ~/panel_bridge ~/.termux/boot/panel_bridge.sh"
+    echo "В Termux выполните: pkill -f 'while true; do .*panel_bridge'; pkill -f panel_bridge.py; pkill -x panel_bridge; rm -rf ~/panel_bridge ~/.termux/boot/panel_bridge.sh"
   fi
   a shell rm -rf /sdcard/panel_bridge >/dev/null 2>&1
 }
@@ -2196,7 +2214,7 @@ menu_bridge() {
   echo "  2) Состояние и лог"
   echo "  3) Открыть доступ к ИК-приёмнику и датчику климата (после каждой перезагрузки, нужен root)"
   echo "  4) Удалить"
-  echo "  5) Обновить мост / устройство Panel Assistant / освещённость (настройки MQTT сохраняются)"
+  echo "  5) Обновить мост / Python или C++ / устройство Panel Assistant / освещённость (настройки MQTT сохраняются)"
   echo "  0) Назад"
   case "$(ask "Выбор" 1)" in
     1) bridge_install ;;

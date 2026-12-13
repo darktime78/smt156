@@ -1,0 +1,279 @@
+diff --git a/app/src/main/assets/device-profiles/zx-smt156.yaml b/app/src/main/assets/device-profiles/zx-smt156.yaml
+index 5f99b615a..17e4b073c 100644
+--- a/app/src/main/assets/device-profiles/zx-smt156.yaml
++++ b/app/src/main/assets/device-profiles/zx-smt156.yaml
+@@ -1,6 +1,6 @@
+ schema: 2
+ id: zx-smt156
+-version: 3.1.3
++version: 3.2.0
+ display_name: ZX-SMT156 / RK3566_T
+ soc_class: Rockchip rk3566
+ soc:
+@@ -26,15 +26,19 @@ metadata:
+     - >-
+       Room climate is an optional enhanced capability; its scaling is evidence-backed but still awaits
+       reporter comparison with the vendor UI.
+-    - The relay control path is not established.
++    - >-
++      Relays use the vendor /dev/gpio_control ioctl (relay 1 = GPIO 3, relay 2 = GPIO 2) and only on a live
++      ZX-SMT156 build string; the IO-1/IO-2 dry-contact inputs (GPIO 0 and 1) are not exposed yet.
+     - Without the root helper, the optional room-climate reader needs locally approved enhanced access.
+     - >-
+       The reported installation had no app-accessible su; USB adb-root, vendor engineering, and persistent
+       unlock routes remain uncharacterised, while runtime route probes remain decisive.
+ requires:
+-  min_core_version: 0.9.5-rc1
++  # hardware.relay_gpio_control arrives in 1.0.5; an older core refuses the profile as unknown fields. (Debug builds report 1.0.0.)
++  min_core_version: 1.0.0
+   drivers:
+     - led.rk3576-ioctl
++    - relay.gpio-control
+     - screen.brightness-zero
+     - sensor.android
+     - sensor.cht8305-daemon
+@@ -67,6 +71,10 @@ hardware:
+     transfer: rk3576-four-bit
+   screen_off: brightness-zero
+   has_button_backlight: false
++  relay_count: 2
++  relay_gpio_control:
++    - 3
++    - 2
+ sensors:
+   light_technology: Ambient light
+   # The GXHT30 vendor driver uses the helper's exact CHT8305-compatible centi-unit input route.
+diff --git a/app/src/main/cpp/gpio_control_jni.c b/app/src/main/cpp/gpio_control_jni.c
+index 93592364f..f6812d2e2 100644
+--- a/app/src/main/cpp/gpio_control_jni.c
++++ b/app/src/main/cpp/gpio_control_jni.c
+@@ -1,4 +1,4 @@
+-// Relays on the Electron SMT97T, switched through the vendor kernel's /dev/gpio_control.
++// Relays on the Electron SMT97T and the ZX-SMT156, switched through the vendor kernel's /dev/gpio_control.
+ // The argument is a pointer to an int holding the GPIO number. Write: cmd 0x40000000 | value (0 or 1).
+ // Read: cmd 0x80000000, and the ioctl return value is the state. The node is world read-write on the
+ // panels that have it, so no root or helper is needed. Written from the protocol an owner documented;
+diff --git a/app/src/main/kotlin/io/panelassistant/android/control/RelayController.kt b/app/src/main/kotlin/io/panelassistant/android/control/RelayController.kt
+index f149fa29f..50b843dae 100644
+--- a/app/src/main/kotlin/io/panelassistant/android/control/RelayController.kt
++++ b/app/src/main/kotlin/io/panelassistant/android/control/RelayController.kt
+@@ -61,7 +61,7 @@ class RelayController(
+     private val ledBase: Int? = profile.buttonLedGpioBase
+     // Physical relays the profile declares. Discovery never offers a node above it.
+     private val relayCap: Int? = profile.relayCount
+-    // Relays on the vendor /dev/gpio_control ioctl (SMT97T), relay 1 first. Exclusive with relay classes.
++    // Relays on the vendor /dev/gpio_control ioctl (SMT97T, ZX-SMT156), relay 1 first. Exclusive with relay classes.
+     // Driven only on the reviewed board whose live build string names it, whatever profile declares them.
+     private val gpioRelays: List<Int> = profile.relayGpioControl.takeIf { GpioControlRelays.boardMatches(it, buildDevice(), buildDisplay()) }.orEmpty()
+ 
+diff --git a/app/src/main/kotlin/io/panelassistant/android/device/profile/ProfileValidator.kt b/app/src/main/kotlin/io/panelassistant/android/device/profile/ProfileValidator.kt
+index 43f0bd2ec..3b86d1c4c 100644
+--- a/app/src/main/kotlin/io/panelassistant/android/device/profile/ProfileValidator.kt
++++ b/app/src/main/kotlin/io/panelassistant/android/device/profile/ProfileValidator.kt
+@@ -317,10 +317,10 @@ internal object ProfileValidator {
+             // supplies its own identity match, so it must not be able to point the ioctl at other pins.
+             // A shipped profile only: an imported copy, even of the reviewed mapping, never drives these relays.
+             if (!bundled) {
+-                reject("hardware.relay_gpio_control", "gpio_control relays are available only in the shipped SMT97T profile.", "relay-gpio-bundled-only")
++                reject("hardware.relay_gpio_control", "gpio_control relays are available only in the shipped SMT97T and ZX-SMT156 profiles.", "relay-gpio-bundled-only")
+             }
+-            if (gpios != GpioControlRelays.SMT97_GPIOS) {
+-                reject("hardware.relay_gpio_control", "Only the reviewed Electron SMT97T relay mapping [4, 5] is supported.", "relay-gpio-unreviewed")
++            if (gpios !in GpioControlRelays.REVIEWED_GPIOS) {
++                reject("hardware.relay_gpio_control", "Only the reviewed relay mappings are supported: Electron SMT97T [4, 5] and ZX-SMT156 [3, 2].", "relay-gpio-unreviewed")
+             }
+             if (document.hardware.relayBase != null || document.hardware.relayBaseFallbacks.isNotEmpty()) {
+                 reject("hardware.relay_gpio_control", "Declare either a relay class or gpio_control relays, not both.", "relay-mechanism-exclusive")
+diff --git a/app/src/main/kotlin/io/panelassistant/android/hardware/GpioControlRelays.kt b/app/src/main/kotlin/io/panelassistant/android/hardware/GpioControlRelays.kt
+index 7b6a4262a..c38b728bd 100644
+--- a/app/src/main/kotlin/io/panelassistant/android/hardware/GpioControlRelays.kt
++++ b/app/src/main/kotlin/io/panelassistant/android/hardware/GpioControlRelays.kt
+@@ -5,14 +5,31 @@ object GpioControlRelays {
+     /** Electron SMT97T: relay 1 is GPIO 4 and relay 2 is GPIO 5 (ha-integration #37). */
+     val SMT97_GPIOS: List<Int> = listOf(4, 5)
+ 
+-    // The observed SMT97T: Build.DEVICE rk3566_t and a build string ZX-SMT97-R... The hyphen keeps a
+-    // ZX-SMT970 or any other ZX-SMT97x build out.
+-    private const val SMT97_DEVICE = "rk3566_t"
+-    private const val SMT97_BUILD_PREFIX = "zx-smt97-"
++    /**
++     * ZX-SMT156: relay 1 (terminal IN1) is GPIO 3 and relay 2 (IN2) is GPIO 2, from the vendor's
++     * "Smart Home Interface Call" document for this board and confirmed by an owner switching both relays.
++     * GPIO 0 and 1 are the IO-1/IO-2 dry-contact lines on the same node; they are not relays.
++     */
++    val SMT156_GPIOS: List<Int> = listOf(3, 2)
+ 
+-    /** True when [gpios] is the reviewed mapping and the live [device] and [buildDisplay] are the SMT97T's. */
++    private data class Board(val gpios: List<Int>, val device: String, val buildPrefix: String)
++
++    // Both boards report Build.DEVICE rk3566_t; only the build string names them (ZX-SMT97-R..., ZX-SMT156-R...).
++    // The trailing hyphen keeps a ZX-SMT970 or ZX-SMT1560 build out. A mapping is honoured only on its own
++    // board, so neither panel can drive the other's pins.
++    private val BOARDS: List<Board> = listOf(
++        Board(SMT97_GPIOS, "rk3566_t", "zx-smt97-"),
++        Board(SMT156_GPIOS, "rk3566_t", "zx-smt156-"),
++    )
++
++    /** The mappings a shipped profile may declare. */
++    val REVIEWED_GPIOS: Set<List<Int>> = BOARDS.mapTo(linkedSetOf()) { it.gpios }
++
++    /** True when [gpios] is a reviewed mapping and the live [device] and [buildDisplay] are that board's. */
+     fun boardMatches(gpios: List<Int>, device: String, buildDisplay: String): Boolean =
+-        gpios == SMT97_GPIOS &&
+-            device.lowercase() == SMT97_DEVICE &&
+-            buildDisplay.lowercase().startsWith(SMT97_BUILD_PREFIX)
++        BOARDS.any {
++            it.gpios == gpios &&
++                device.lowercase() == it.device &&
++                buildDisplay.lowercase().startsWith(it.buildPrefix)
++        }
+ }
+diff --git a/app/src/test/kotlin/io/panelassistant/android/control/ElectronSmt97RelayTest.kt b/app/src/test/kotlin/io/panelassistant/android/control/ElectronSmt97RelayTest.kt
+index b6cb320fe..1c93c53da 100644
+--- a/app/src/test/kotlin/io/panelassistant/android/control/ElectronSmt97RelayTest.kt
++++ b/app/src/test/kotlin/io/panelassistant/android/control/ElectronSmt97RelayTest.kt
+@@ -38,7 +38,9 @@ class ElectronSmt97RelayTest {
+         assertEquals(true, relay.read(2))
+     }
+ 
+-    @Test fun smt156AndOtherRk3566BuildsKeepTheirProfileAndGetNoRelay() {
++    // The ZX-SMT156 profile now declares its own relays ([3, 2]); on an SMT97 live build string they stay off,
++    // so the SMT97's pins are never driven through it (ZxSmt156RelayTest covers the SMT156's own build).
++    @Test fun smt156AndOtherRk3566BuildsKeepTheirProfileAndNeverGetTheSmt97Relays() {
+         for (facts in listOf(SMT156, DeviceFacts("rk3566_t", "rk3566_t", "", "ZX-SMT156-R128V1.2B"), DeviceFacts("rk3566_t", "rk3566_t", "", "zx-smt9"))) {
+             val resolved = resolve(facts)
+             assertEquals("$facts", "zx-smt156", resolved.profile.id)
+diff --git a/app/src/test/kotlin/io/panelassistant/android/control/ZxSmt156RelayTest.kt b/app/src/test/kotlin/io/panelassistant/android/control/ZxSmt156RelayTest.kt
+new file mode 100644
+index 000000000..6c8691397
+--- /dev/null
++++ b/app/src/test/kotlin/io/panelassistant/android/control/ZxSmt156RelayTest.kt
+@@ -0,0 +1,115 @@
++package io.panelassistant.android.control
++
++import io.panelassistant.android.BuildConfig
++import io.panelassistant.android.device.profile.BundledProfileFixtures
++import io.panelassistant.android.device.profile.DeviceFacts
++import io.panelassistant.android.device.profile.ProfilePreferences
++import io.panelassistant.android.device.profile.ProfileValidator
++import io.panelassistant.android.device.profile.ProfileYaml
++import io.panelassistant.android.device.profile.ResolvedProfile
++import io.panelassistant.android.device.profile.RuntimeProfileRegistry
++import io.panelassistant.android.hardware.GpioControl
++import io.panelassistant.android.hardware.GpioControlRelays
++import io.panelassistant.android.testsupport.scratchDirectory
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * The ZX-SMT156 switches its two relays on the same vendor /dev/gpio_control ioctl as the SMT97T, on its own
++ * pins: relay 1 (IN1) is GPIO 3 and relay 2 (IN2) is GPIO 2. Both boards report rk3566_t, so the relays are
++ * driven only on a live ZX-SMT156 build string, and GPIO 0/1 (the IO-1/IO-2 inputs) are never touched.
++ */
++class ZxSmt156RelayTest {
++
++    @Test fun smt156BuildStringGetsTwoRelaysOnGpio3And2() {
++        val resolved = resolve(SMT156)
++        assertEquals("zx-smt156", resolved.profile.id)
++        val gpio = FakeGpio()
++        val relay = RelayController(resolved.profile, FakeRootShell(), gpioControl = gpio, buildDisplay = { SMT156.buildDisplay }, buildDevice = { "rk3566_t" })
++        assertEquals(2, relay.count())
++        assertTrue(relay.set(1, true))
++        assertTrue(relay.set(2, false))
++        assertFalse(relay.set(3, true))
++        assertEquals(listOf(3 to true, 2 to false), gpio.writes)
++        gpio.state[2] = true
++        assertEquals(true, relay.read(2))
++        assertTrue("the IO-1/IO-2 lines are not relays", gpio.writes.none { it.first in setOf(0, 1) })
++    }
++
++    // Same profile (it matches any rk3566_t), but without the SMT156 build string nothing is switched.
++    @Test fun otherRk3566BuildsKeepTheProfileWithoutRelays() {
++        for (live in listOf("", "rk3566_t-userdebug 13", "ZX-SMT1560-R1", "zx-smt156")) {
++            val gpio = FakeGpio()
++            val relay = RelayController(resolve(DeviceFacts("rk3566_t", "rk3566_t", "", live)).profile, FakeRootShell(),
++                gpioControl = gpio, buildDisplay = { live }, buildDevice = { "rk3566_t" })
++            assertEquals(live, 0, relay.count())
++            assertFalse(relay.set(1, true))
++            assertTrue(gpio.writes.isEmpty())
++        }
++    }
++
++    @Test fun mappingsAreBoundToTheirOwnBoard() {
++        assertTrue(GpioControlRelays.boardMatches(listOf(3, 2), "rk3566_t", "ZX-SMT156-R128V1.2B"))
++        assertTrue(GpioControlRelays.boardMatches(listOf(4, 5), "rk3566_t", "ZX-SMT97-R128V1.2A"))
++        assertFalse(GpioControlRelays.boardMatches(listOf(4, 5), "rk3566_t", "ZX-SMT156-R128V1.2B"))
++        assertFalse(GpioControlRelays.boardMatches(listOf(3, 2), "rk3566_t", "ZX-SMT97-R128V1.2A"))
++        assertFalse(GpioControlRelays.boardMatches(listOf(2, 3), "rk3566_t", "ZX-SMT156-R128V1.2B"))
++        assertFalse(GpioControlRelays.boardMatches(listOf(3, 2), "rk3568_r", "ZX-SMT156-R128V1.2B"))
++    }
++
++    @Test fun theShippedMappingValidatesAndAlteredOnesDoNot() {
++        val shipped = BundledProfileFixtures.bundledById.getValue("zx-smt156")
++        assertTrue(ProfileValidator.validate(shipped.document, BuildConfig.VERSION_NAME, bundled = true).none { it.path == "hardware.relay_gpio_control" })
++        for (mapping in listOf("    - 2\n    - 3", "    - 0\n    - 1", "    - 3\n    - 4")) {
++            val altered = shipped.rawYaml.replace("  relay_gpio_control:\n    - 3\n    - 2", "  relay_gpio_control:\n$mapping")
++            assertTrue(altered != shipped.rawYaml)
++            val document = requireNotNull(ProfileYaml.parse(altered).document)
++            val issues = ProfileValidator.validate(document, BuildConfig.VERSION_NAME, bundled = true)
++            assertTrue("$mapping $issues", issues.any { it.path == "hardware.relay_gpio_control" })
++        }
++        // An imported copy, even of the reviewed mapping, never drives these relays.
++        val imported = requireNotNull(ProfileYaml.parse(shipped.rawYaml.replace("id: zx-smt156", "id: imported-smt156")).document)
++        assertTrue(ProfileValidator.validate(imported, BuildConfig.VERSION_NAME, bundled = false).any { it.path == "hardware.relay_gpio_control" })
++    }
++
++    private class FakeGpio : GpioControl {
++        val writes = mutableListOf<Pair<Int, Boolean>>()
++        val state = mutableMapOf<Int, Boolean>()
++        override fun available() = true
++        override fun write(gpio: Int, on: Boolean): Boolean { writes += gpio to on; state[gpio] = on; return true }
++        override fun read(gpio: Int): Boolean? = state[gpio] ?: false
++    }
++
++    private fun resolve(facts: DeviceFacts): ResolvedProfile {
++        val filesDir = scratchDirectory("smt156-relay").toFile()
++        return try {
++            RuntimeProfileRegistry(
++                filesDir = filesDir,
++                preferences = MemoryPreferences(),
++                bundledLoader = BundledProfileFixtures::rawByName,
++                facts = facts,
++                coreVersion = BuildConfig.VERSION_NAME,
++                clock = { 1_000L },
++            ).resolveForStartup()
++        } finally {
++            filesDir.deleteRecursively()
++        }
++    }
++
++    private class MemoryPreferences : ProfilePreferences {
++        private val values = mutableMapOf<String, Any?>()
++        override fun getString(key: String, default: String): String = values[key] as? String ?: default
++        override fun getLong(key: String, default: Long): Long = values[key] as? Long ?: default
++        override fun put(vararg values: Pair<String, Any?>): Boolean {
++            values.forEach { (key, value) -> if (value == null) this.values.remove(key) else this.values[key] = value }
++            return true
++        }
++    }
++
++    private companion object {
++        // The firmware named in the profile's tested_firmware; the owner's own getprop goes in the issue.
++        val SMT156 = DeviceFacts("rk3566_t", "rk3566_t", "", "ZX-SMT156-R128V1.2B")
++    }
++}
+diff --git a/app/src/test/kotlin/io/panelassistant/android/device/profile/BundledProfileParityTest.kt b/app/src/test/kotlin/io/panelassistant/android/device/profile/BundledProfileParityTest.kt
+index 88621a3d6..e0e64ddb3 100644
+--- a/app/src/test/kotlin/io/panelassistant/android/device/profile/BundledProfileParityTest.kt
++++ b/app/src/test/kotlin/io/panelassistant/android/device/profile/BundledProfileParityTest.kt
+@@ -1096,7 +1096,7 @@ class BundledProfileParityTest {
+             "smt1019.yaml" to "ccf23e819f3e5eea79a5f7efab3bfd38331cedfd40b6185f3ced915b4ac845a1",
+             "tpa10.yaml" to "0d7fabc9fff76e7949c4575aec7b75a6e73facf44ac98af928c2ff06280c4d75",
+             "wf1589t.yaml" to "d899f9fce75bcd5dc55f10a546896a0164642ba3e4b93aec0300bbb217bfd0a2",
+-            "zx-smt156.yaml" to "8c5fe65c26eaefb964899dfaf596adf6df485285a94ce0eeecd65b2d833a389e",
++            "zx-smt156.yaml" to "32582111546eb676b09ada07f934e6f88a43c52e5390bbfcaff98fff5dae2c47",
+             "zx-smt97.yaml" to "376d9fcde08908daf0d7d7f52c4f0cf279ca08247e2fa619d6b69c4d02482eee",
+         )
+         val EXPECTED_UNOFFICIAL_IDS = setOf(

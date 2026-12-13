@@ -13,3 +13,5 @@ smt156.conf
 zigbee-network-backup.json
 *.hpb
 __pycache__/
+bridge/cpp/panel_bridge
+bridge/cpp/*.o

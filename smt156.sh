@@ -24,7 +24,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="3.10"
+VERSION="3.11"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- UI language: --lang ru|en, SMT156_LANG or system locale ($LANG)
 THIS_LANG=en
@@ -2014,7 +2014,7 @@ BRIDGE_MIN="3.7"     # the bridge version this script version expects
 bridge_src() { # find the bridge files next to the script and check their version
   local d v
   for d in "$SCRIPT_DIR/bridge" "$SCRIPT_DIR" "$WORKDIR/bridge"; do
-    [[ -f "$d/panel_bridge.py" && -f "$d/install-termux.sh" ]] || continue
+    [[ -f "$d/panel_bridge.py" && -f "$d/install-termux.sh" && -f "$d/cpp/panel_bridge.cpp" ]] || continue
     v=$(grep -m1 -oE '^VERSION = "[0-9.]+' "$d/panel_bridge.py" | grep -oE '[0-9.]+$')
     if [[ -z "$v" ]] || ! ver_ge "$v" "$BRIDGE_MIN"; then
       warn "$d has an old bridge version (${v:-before 3.2}), $BRIDGE_MIN is needed — update the whole repository (git pull or a new archive)," >&2
@@ -2101,6 +2101,7 @@ EOF
   iomode=$(ask "IO-1/IO-2 lines: input — sensor (dry contact), output — switch" "input")
   yes_no "Send IR remote codes to HA?" && ir=true || ir=false
   yes_no "Send temperature and humidity (only if Panel Assistant does not provide them)?" && clim=true || clim=false
+  local variant; variant=$(bridge_variant_ask python)
 
   local tmp; tmp=$(mktemp -d)
   python3 -I - "$tmp/panel_bridge.json" "$broker" "$user" "$pass" "$node" "$name" "$iomode" "$ir" "$clim" <<'PYJ'
@@ -2112,7 +2113,7 @@ json.dump({"BROKER": broker, "PORT": 1883, "USER": user, "PASSWORD": pw, "NODE":
 PYJ
   bridge_link_json "$tmp/panel_bridge.link.json"
   a shell mkdir -p /sdcard/panel_bridge >/dev/null
-  a push "$src/panel_bridge.py" "$src/install-termux.sh" "$tmp/panel_bridge.json" "$tmp/panel_bridge.link.json" /sdcard/panel_bridge/ >/dev/null \
+  a push "$src/panel_bridge.py" "$src/cpp/panel_bridge.cpp" "$src/install-termux.sh" "$tmp/panel_bridge.json" "$tmp/panel_bridge.link.json" /sdcard/panel_bridge/ >/dev/null \
     && ok "Files copied to /sdcard/panel_bridge/" || { rm -rf "$tmp"; err "adb push failed"; return 1; }
   rm -rf "$tmp"
   ash pm grant com.termux android.permission.READ_EXTERNAL_STORAGE  >/dev/null 2>&1
@@ -2124,9 +2125,9 @@ PYJ
   say "Starting the installation in Termux on the panel"
   ash input keyevent 224 >/dev/null 2>&1                              # wake the screen
   ash am start -n com.termux/.app.TermuxActivity >/dev/null 2>&1; sleep 4
-  ash input text 'bash%s/sdcard/panel_bridge/install-termux.sh'; ash input keyevent 66
-  echo "  The installation is running on the panel screen (Python, paho-mqtt) — 2–5 minutes. If the command was not typed,"
-  echo "  type it in Termux manually: bash /sdcard/panel_bridge/install-termux.sh"
+  ash input text "bash%s/sdcard/panel_bridge/install-termux.sh%s--$variant"; ash input keyevent 66
+  echo "  The installation is running on the panel's screen ($([[ $variant == cpp ]] && echo "clang and the C++ build" || echo "Python, paho-mqtt")) — 2–5 minutes. If the command was not typed,"
+  echo "  type in Termux by hand: bash /sdcard/panel_bridge/install-termux.sh --$variant"
   if [[ "$ROOT" != none ]]; then
     local i
     for i in $(seq 1 60); do
@@ -2148,20 +2149,36 @@ The bridge starts by itself after a panel reboot (Termux:Boot). Check which rela
 EOF
 }
 
-bridge_update() { # update panel_bridge.py only, the settings on the panel stay
+bridge_variant_ask() { # bridge_variant_ask <python|keep> — Python or C++ → output: python, cpp or keep
+  local def=1
+  echo "Bridge variant:" >&2
+  if [[ "$1" == keep ]]; then
+    echo "  1) keep the installed one   2) Python   3) C++ (native)" >&2
+    case "$(ask "Choice" 1)" in 2) echo python ;; 3) echo cpp ;; *) echo keep ;; esac
+    return
+  fi
+  echo "  1) Python — easier to edit right on the panel; installs Python and paho-mqtt (~150 MB), ~25 MB of memory" >&2
+  echo "  2) C++ — native, ~2 MB of memory; built on the panel with clang from Termux (temporary," >&2
+  echo "     until Panel Assistant itself has the relays). Same settings and HA entities." >&2
+  case "$(ask "Choice" "$def")" in 2) echo cpp ;; *) echo python ;; esac
+}
+
+bridge_update() { # update the bridge (Python or C++), the settings on the panel stay
   local src; src=$(bridge_src) || { err "No bridge/panel_bridge.py next to the script — download the whole repository."; return 1; }
   connect_panel || return
   detect_root
-  local tmp; tmp=$(mktemp -d)
+  local tmp variant flag=""; tmp=$(mktemp -d)
   bridge_link_json "$tmp/panel_bridge.link.json"
+  variant=$(bridge_variant_ask keep)
+  [[ "$variant" != keep ]] && flag="--$variant"
   a shell mkdir -p /sdcard/panel_bridge >/dev/null
-  a push "$src/panel_bridge.py" "$src/install-termux.sh" "$tmp/panel_bridge.link.json" /sdcard/panel_bridge/ >/dev/null || { rm -rf "$tmp"; err "adb push failed"; return 1; }
+  a push "$src/panel_bridge.py" "$src/cpp/panel_bridge.cpp" "$src/install-termux.sh" "$tmp/panel_bridge.link.json" /sdcard/panel_bridge/ >/dev/null || { rm -rf "$tmp"; err "adb push failed"; return 1; }
   rm -rf "$tmp"
   ash input keyevent 224 >/dev/null 2>&1
   ash am start -n com.termux/.app.TermuxActivity >/dev/null 2>&1; sleep 4
-  ash input text 'bash%s/sdcard/panel_bridge/install-termux.sh%s--update'; ash input keyevent 66
+  ash input text "bash%s/sdcard/panel_bridge/install-termux.sh%s--update${flag:+%s$flag}"; ash input keyevent 66
   ok "Update started in Termux on the panel (settings and password are unchanged)"
-  echo "  If the command was not typed, type in Termux: bash /sdcard/panel_bridge/install-termux.sh --update"
+  echo "  If the command was not typed, type in Termux: bash /sdcard/panel_bridge/install-termux.sh --update${flag:+ $flag}"
   sleep 15; [[ "$ROOT" != none ]] && bridge_status
 }
 
@@ -2169,9 +2186,10 @@ bridge_status() {
   connect_panel || return
   detect_root
   [[ "$ROOT" != none ]] || { warn "Without root the Termux log cannot be read: open Termux → cat ~/panel_bridge/panel_bridge.log"; return; }
-  echo "Process: $(ash 'ps -A -o PID,ARGS' | grep '[p]anel_bridge.py' | sed 's/^ *//' | head -2 | tr '\n' ';')"
+  echo "Process: $(ash 'ps -A -o PID,ARGS' | grep -E '[p]anel_bridge\.py|[.]/panel_bridge$' | sed 's/^ *//' | head -2 | tr '\n' ';')"
+  echo "Variant: $(rsh "cat $TERMUX_HOME/panel_bridge/variant 2>/dev/null" || true)"
   echo "Autostart: $(rsh "ls $TERMUX_HOME/.termux/boot/panel_bridge.sh 2>/dev/null" | grep -q boot && echo yes || echo no)"
-  echo "Version on the panel: $(rsh "grep -m1 -o '^VERSION = \"[0-9.]*' $TERMUX_HOME/panel_bridge/panel_bridge.py 2>/dev/null" | grep -o '[0-9.]*$' || echo 'older than 3.2')"
+  echo "Version on the panel: $(rsh "if [ \"\$(cat $TERMUX_HOME/panel_bridge/variant 2>/dev/null)\" = cpp ]; then $TERMUX_HOME/panel_bridge/panel_bridge --version; else grep -m1 -o '^VERSION = \"[0-9.]*' $TERMUX_HOME/panel_bridge/panel_bridge.py; fi 2>/dev/null" | grep -o '[0-9.]*\( (C++)\)\?$' || echo 'older than 3.2')"
   echo "Extra settings (panel_bridge.link.json): $(rsh "cat $TERMUX_HOME/panel_bridge/panel_bridge.link.json 2>/dev/null" || true)"
   echo "Log since the last start:"
   rsh "f=$TERMUX_HOME/panel_bridge/panel_bridge.log; n=\$(grep -n '^=====' \$f 2>/dev/null | tail -1 | cut -d: -f1); tail -n +\${n:-1} \$f 2>/dev/null | tail -n 25" | sed 's/^/    /'
@@ -2182,10 +2200,10 @@ bridge_remove() {
   detect_root
   confirm_word "Remove the panel_bridge bridge from the panel (its HA entities will become unavailable)?" || return
   if [[ "$ROOT" != none ]]; then
-    rsh "pkill -f panel_bridge.py; rm -rf $TERMUX_HOME/panel_bridge $TERMUX_HOME/.termux/boot/panel_bridge.sh"
+    rsh "pkill -f 'while true; do .*panel_bridge'; pkill -f panel_bridge.py; pkill -x panel_bridge; rm -rf $TERMUX_HOME/panel_bridge $TERMUX_HOME/.termux/boot/panel_bridge.sh"
     ok "Bridge removed. In HA, delete the device in the MQTT integration."
   else
-    echo "In Termux run: pkill -f panel_bridge.py; rm -rf ~/panel_bridge ~/.termux/boot/panel_bridge.sh"
+    echo "In Termux run: pkill -f 'while true; do .*panel_bridge'; pkill -f panel_bridge.py; pkill -x panel_bridge; rm -rf ~/panel_bridge ~/.termux/boot/panel_bridge.sh"
   fi
   a shell rm -rf /sdcard/panel_bridge >/dev/null 2>&1
 }
@@ -2196,7 +2214,7 @@ menu_bridge() {
   echo "  2) Status and log"
   echo "  3) Open access to the IR receiver and climate sensor (after every reboot, needs root)"
   echo "  4) Remove"
-  echo "  5) Update the bridge / Panel Assistant device / illuminance (MQTT settings are kept)"
+  echo "  5) Update the bridge / Python or C++ / Panel Assistant device / illuminance (MQTT settings are kept)"
   echo "  0) Back"
   case "$(ask "Choice" 1)" in
     1) bridge_install ;;
