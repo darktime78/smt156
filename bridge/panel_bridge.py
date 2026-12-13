@@ -1,10 +1,13 @@
 #!/data/data/com.termux/files/usr/bin/python
-# panel_bridge.py v3.6 — MQTT bridge for the ELC SMT156 (rk3566_t), runs in Termux on the panel.
+# panel_bridge.py v3.7 — MQTT bridge for the ELC SMT156 (rk3566_t), runs in Termux on the panel.
 # Based on the vendor documentation (android13 Smart Home Interface Call):
 #   /dev/gpio_control: GPIO0 = IO-1, GPIO1 = IO-2, GPIO2 = relay 2 (IN2), GPIO3 = relay 1 (IN1)
 #   ioctl: write 0x40000000|value, read 0x80000000, argument — pointer to int gpio
 #   The RGB light (/dev/ledjni) is left to Panel Assistant (its LED light entity: colour and brightness).
 #   IR receiver: input «fdd70030.pwm»; climate: input «sun-ths» (ABS_THROTTLE) and «sun-hum» (axis 0x1d)
+#   Light sensor: input «lightsensor-level», ABS_MISC = level 0..7; Android turns it into lux with the
+#   table LIGHT_LUX (seen in dumpsys sensorservice) and reports only changes, so after an app restart
+#   Panel Assistant has no value until the level changes. The bridge reads the current level at once.
 import fcntl, json, os, select, struct, threading, time
 import paho.mqtt.client as mqtt
 
@@ -20,6 +23,7 @@ IO_LINES = {1: 0, 2: 1}      # IO line -> GPIO; {} — disable
 IO_MODE = "input"            # "input" — sensor (dry contact), "output" — switch
 ENABLE_IR = True
 ENABLE_CLIMATE = False       # True only if Panel Assistant does not provide temperature/humidity
+ENABLE_LIGHT = False         # illuminance from the light sensor, available right after a start
 TEMP_OFFSET = 0.0            # correction for case self-heating, °C
 POLL = 1.0                   # IO input polling, seconds
 LINK_TO_PANEL = False        # True: entities appear inside the Panel Assistant device (matched by MAC)
@@ -45,7 +49,9 @@ for _cfg in (os.environ.get("PANEL_BRIDGE_CONFIG") or os.path.join(_here, "panel
 GPIO_DEV = "/dev/gpio_control"
 CMD_WRITE, CMD_READ = 0x40000000, 0x80000000
 EV_KEY, EV_ABS = 1, 3
-ABS_THROTTLE, ABS_HUM = 0x06, 0x1D
+ABS_THROTTLE, ABS_HUM, ABS_MISC = 0x06, 0x1D, 0x28
+LIGHT_LUX = [10, 160, 225, 320, 640, 1280, 2600, 10240]   # level -> lux, as the firmware's Android driver
+EVIOCGABS_MISC = (2 << 30) | (24 << 16) | (ord("E") << 8) | (0x40 + ABS_MISC)   # _IOR('E', 0x40+abs, input_absinfo)
 EVENT_FMT = "qqHHi"          # struct input_event on arm64
 EVENT_SIZE = struct.calcsize(EVENT_FMT)
 BASE = f"panel/{NODE}"
@@ -139,6 +145,10 @@ def discovery(client):
     if ENABLE_IR:
         pub("sensor", "ir", {"name": "IR kod", "state_topic": f"{BASE}/ir",
                              "value_template": "{{ value_json.code }}", "icon": "mdi:remote"})
+    if ENABLE_LIGHT:
+        pub("sensor", "illuminance", {"name": "Osveshchennost", "state_topic": f"{BASE}/illuminance",
+                                      "unit_of_measurement": "lx", "device_class": "illuminance",
+                                      "state_class": "measurement", "json_attributes_topic": f"{BASE}/illuminance/attr"})
     if ENABLE_CLIMATE:
         for k, unit in (("temperature", "°C"), ("humidity", "%")):
             pub("sensor", k, {"name": k.capitalize(), "state_topic": f"{BASE}/{k}",
@@ -159,6 +169,7 @@ def on_connect(client, userdata, flags, reason_code, properties):
     for n in OUTPUTS:
         client.subscribe(f"{BASE}/{key(n)}/set")
     publish_outputs(client)
+    publish_light(client)
     client.publish(f"homeassistant/light/{NODE}_led/config", "", retain=True)   # remove the RGB entity of bridge 3.4/3.5
 
 
@@ -171,6 +182,21 @@ def on_message(client, userdata, msg):
 
 
 io_last = {}                     # last published IO state; cleared on (re)connect
+light_level = None               # last light sensor level (0..7), None until read
+
+
+def publish_light(client):
+    if ENABLE_LIGHT and light_level is not None and client.is_connected():
+        lvl = max(0, min(light_level, len(LIGHT_LUX) - 1))
+        client.publish(f"{BASE}/illuminance", LIGHT_LUX[lvl], retain=True)
+        client.publish(f"{BASE}/illuminance/attr", json.dumps({"level": light_level}), retain=True)
+
+
+def light_read_now(fd):
+    """Current ABS_MISC value of the light input (the kernel keeps it even when nothing changes)."""
+    buf = bytearray(24)
+    fcntl.ioctl(fd, EVIOCGABS_MISC, buf, True)
+    return struct.unpack("i", bytes(buf[:4]))[0]
 
 
 def io_loop(client):
@@ -194,14 +220,25 @@ def input_loop(client):
 
 
 def _input_loop(client):
-    wanted = (["pwm"] if ENABLE_IR else []) + (["sun-ths", "sun-hum"] if ENABLE_CLIMATE else [])
+    global light_level
+    wanted = ((["pwm"] if ENABLE_IR else []) + (["sun-ths", "sun-hum"] if ENABLE_CLIMATE else [])
+              + (["lightsensor"] if ENABLE_LIGHT else []))
     fds = {}
     for k, path in find_input(wanted).items():
         try:
-            fds[os.open(path, os.O_RDONLY)] = k
-            print(f"reading {k}: {path}")
+            fd = os.open(path, os.O_RDONLY)
         except PermissionError:
             print(f"no access to {path} ({k})")
+            continue
+        fds[fd] = k
+        print(f"reading {k}: {path}")
+        if k == "lightsensor":
+            try:
+                light_level = light_read_now(fd)
+                print(f"light: level {light_level}")
+                publish_light(client)
+            except OSError as e:
+                print(f"light: current level not readable ({e}), waiting for a change")
     while fds:
         ready, _, _ = select.select(list(fds), [], [])
         for fd in ready:
@@ -215,9 +252,12 @@ def _input_loop(client):
                     client.publish(f"{BASE}/temperature", round(climate_value(value) + TEMP_OFFSET, 1), retain=True)
                 elif kind == "sun-hum" and etype == EV_ABS and code == ABS_HUM:
                     client.publish(f"{BASE}/humidity", climate_value(value), retain=True)
+                elif kind == "lightsensor" and etype == EV_ABS and code == ABS_MISC:
+                    light_level = value
+                    publish_light(client)
 
 
-VERSION = "3.6"
+VERSION = "3.7"
 
 
 def main():

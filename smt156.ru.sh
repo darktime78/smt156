@@ -24,7 +24,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="3.9"
+VERSION="3.10"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- язык интерфейса: --lang ru|en, SMT156_LANG или локаль системы ($LANG)
 THIS_LANG=ru
@@ -2009,7 +2009,7 @@ menu_readme() {
 # =============================================================================
 TERMUX_HOME=/data/data/com.termux/files/home
 
-BRIDGE_MIN="3.6"     # версия моста, которую ждёт эта версия скрипта
+BRIDGE_MIN="3.7"     # версия моста, которую ждёт эта версия скрипта
 
 bridge_src() { # найти файлы моста рядом со скриптом и проверить их версию
   local d v
@@ -2044,17 +2044,21 @@ bridge_input_access() { # открыть /dev/input/eventN для ИК/клим�
   fi
 }
 
-bridge_link_json() { # bridge_link_json <файл> — показывать реле внутри устройства Panel Assistant?
-  local out="$1" link=false macs m
+bridge_link_json() { # bridge_link_json <файл> — реле в устройстве Panel Assistant? освещённость из моста?
+  local out="$1" link=false light=false macs m
   if ash pm list packages | grep -qiE "$PA_PATTERN"; then
     echo "Реле, IO и ИК можно показать внутри устройства Panel Assistant, а не отдельным устройством MQTT."
     echo "  Home Assistant объединяет устройства с одинаковым MAC-адресом — мост сообщит MAC панели."
     yes_no "Показывать их в устройстве Panel Assistant?" && link=true
   fi
+  echo "Датчик освещённости: Android сообщает только об изменениях, поэтому после перезапуска Panel Assistant"
+  echo "  его «Illuminance» пуст, пока свет не изменится. Мост читает текущее значение сразу (8 ступеней, 10…10240 лк)."
+  yes_no "Публиковать освещённость из моста (сенсор «Osveshchennost»)?" && light=true
   for m in eth0 wlan0; do macs+=" $(ash cat /sys/class/net/$m/address 2>/dev/null | tr -d '\r' | grep -iE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$')"; done
-  python3 -I -c 'import json,sys; json.dump({"LINK_TO_PANEL": sys.argv[2] == "true", "MACS": sys.argv[3].split()}, open(sys.argv[1], "w"))' "$out" "$link" "$macs"
+  python3 -I -c 'import json,sys; json.dump({"LINK_TO_PANEL": sys.argv[2] == "true", "MACS": sys.argv[3].split(), "ENABLE_LIGHT": sys.argv[4] == "true"}, open(sys.argv[1], "w"))' "$out" "$link" "$macs" "$light"
   [[ "$link" == true ]] && echo "  MAC панели: ${macs# } (если пусто — мост прочитает их сам)"
   [[ "$link" == true ]] && echo "  Если раньше было отдельное устройство «SMT156 …» в MQTT, после переноса удалите его, когда оно опустеет."
+  [[ "$light" == true ]] && echo "  Panel Assistant → источник освещённости: выберите сенсор «Osveshchennost» моста (автояркость, тема Ambient)."
 }
 
 bridge_install() {
@@ -2192,7 +2196,7 @@ menu_bridge() {
   echo "  2) Состояние и лог"
   echo "  3) Открыть доступ к ИК-приёмнику и датчику климата (после каждой перезагрузки, нужен root)"
   echo "  4) Удалить"
-  echo "  5) Обновить мост / показывать в устройстве Panel Assistant или отдельно (настройки MQTT сохраняются)"
+  echo "  5) Обновить мост / устройство Panel Assistant / освещённость (настройки MQTT сохраняются)"
   echo "  0) Назад"
   case "$(ask "Выбор" 1)" in
     1) bridge_install ;;
