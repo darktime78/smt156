@@ -1,0 +1,343 @@
+diff --git a/custom_components/panel_assistant/panel_assistant_transport_v1.json b/custom_components/panel_assistant/panel_assistant_transport_v1.json
+index 429d45b..49f56f5 100644
+--- a/custom_components/panel_assistant/panel_assistant_transport_v1.json
++++ b/custom_components/panel_assistant/panel_assistant_transport_v1.json
+@@ -29,6 +29,14 @@
+         "source_count"
+       ]
+     },
++    {
++      "channel": null,
++      "family": "input",
++      "platform": "binary_sensor",
++      "translation_key": "input",
++      "unique_suffix": "input{index}",
++      "attributes": []
++    },
+     {
+       "channel": "diag_usb_debugging",
+       "family": null,
+diff --git a/custom_components/panel_assistant/strings.json b/custom_components/panel_assistant/strings.json
+index 38be4e8..09744a6 100644
+--- a/custom_components/panel_assistant/strings.json
++++ b/custom_components/panel_assistant/strings.json
+@@ -249,6 +249,22 @@
+           }
+         }
+       },
++      "input": {
++        "name": "Input {index}",
++        "state_attributes": {
++          "unknown_reason": {
++            "name": "Reason",
++            "state": {
++              "waiting": "Waiting for the first reading",
++              "not_shared": "Not shared by the panel",
++              "not_readable": "The panel can't read it",
++              "not_on_wifi": "Not connected over Wi-Fi",
++              "turned_off": "Turned off",
++              "not_ready": "Not ready"
++            }
++          }
++        }
++      },
+       "usb_debugging": {
+         "name": "USB debugging",
+         "state_attributes": {
+diff --git a/custom_components/panel_assistant/translations/cs.json b/custom_components/panel_assistant/translations/cs.json
+index 6bb7846..a903045 100644
+--- a/custom_components/panel_assistant/translations/cs.json
++++ b/custom_components/panel_assistant/translations/cs.json
+@@ -249,6 +249,22 @@
+           }
+         }
+       },
++      "input": {
++        "name": "Vstup {index}",
++        "state_attributes": {
++          "unknown_reason": {
++            "name": "Důvod",
++            "state": {
++              "waiting": "Čeká se na první měření",
++              "not_shared": "Panel hodnotu nesdílí",
++              "not_readable": "Panel hodnotu nedokáže přečíst",
++              "not_on_wifi": "Nepřipojeno přes Wi-Fi",
++              "turned_off": "Vypnuto",
++              "not_ready": "Nepřipraveno"
++            }
++          }
++        }
++      },
+       "usb_debugging": {
+         "name": "Ladění USB",
+         "state_attributes": {
+diff --git a/custom_components/panel_assistant/translations/de.json b/custom_components/panel_assistant/translations/de.json
+index 6194826..7a7115f 100644
+--- a/custom_components/panel_assistant/translations/de.json
++++ b/custom_components/panel_assistant/translations/de.json
+@@ -637,6 +637,22 @@
+           }
+         }
+       },
++      "input": {
++        "name": "Eingang {index}",
++        "state_attributes": {
++          "unknown_reason": {
++            "name": "Grund",
++            "state": {
++              "waiting": "Warten auf den ersten Messwert",
++              "not_shared": "Vom Panel nicht freigegeben",
++              "not_readable": "Das Panel kann den Wert nicht lesen",
++              "not_on_wifi": "Nicht über Wi-Fi verbunden",
++              "turned_off": "Ausgeschaltet",
++              "not_ready": "Nicht bereit"
++            }
++          }
++        }
++      },
+       "usb_debugging": {
+         "name": "USB-Debugging",
+         "state_attributes": {
+diff --git a/custom_components/panel_assistant/translations/en.json b/custom_components/panel_assistant/translations/en.json
+index 38be4e8..09744a6 100644
+--- a/custom_components/panel_assistant/translations/en.json
++++ b/custom_components/panel_assistant/translations/en.json
+@@ -249,6 +249,22 @@
+           }
+         }
+       },
++      "input": {
++        "name": "Input {index}",
++        "state_attributes": {
++          "unknown_reason": {
++            "name": "Reason",
++            "state": {
++              "waiting": "Waiting for the first reading",
++              "not_shared": "Not shared by the panel",
++              "not_readable": "The panel can't read it",
++              "not_on_wifi": "Not connected over Wi-Fi",
++              "turned_off": "Turned off",
++              "not_ready": "Not ready"
++            }
++          }
++        }
++      },
+       "usb_debugging": {
+         "name": "USB debugging",
+         "state_attributes": {
+diff --git a/custom_components/panel_assistant/translations/es.json b/custom_components/panel_assistant/translations/es.json
+index eb76549..2d05679 100644
+--- a/custom_components/panel_assistant/translations/es.json
++++ b/custom_components/panel_assistant/translations/es.json
+@@ -637,6 +637,22 @@
+           }
+         }
+       },
++      "input": {
++        "name": "Entrada {index}",
++        "state_attributes": {
++          "unknown_reason": {
++            "name": "Motivo",
++            "state": {
++              "waiting": "Esperando la primera lectura",
++              "not_shared": "El panel no lo comparte",
++              "not_readable": "El panel no puede leerlo",
++              "not_on_wifi": "No conectado por Wi-Fi",
++              "turned_off": "Desactivado",
++              "not_ready": "No está listo"
++            }
++          }
++        }
++      },
+       "usb_debugging": {
+         "name": "Depuración USB",
+         "state_attributes": {
+diff --git a/custom_components/panel_assistant/translations/fr.json b/custom_components/panel_assistant/translations/fr.json
+index d85a7a6..45f4d54 100644
+--- a/custom_components/panel_assistant/translations/fr.json
++++ b/custom_components/panel_assistant/translations/fr.json
+@@ -637,6 +637,22 @@
+           }
+         }
+       },
++      "input": {
++        "name": "Entrée {index}",
++        "state_attributes": {
++          "unknown_reason": {
++            "name": "Raison",
++            "state": {
++              "waiting": "En attente de la première mesure",
++              "not_shared": "Non partagé par le panneau",
++              "not_readable": "Le panneau ne peut pas le lire",
++              "not_on_wifi": "Non connecté en Wi-Fi",
++              "turned_off": "Désactivé",
++              "not_ready": "Pas prêt"
++            }
++          }
++        }
++      },
+       "usb_debugging": {
+         "name": "Débogage USB",
+         "state_attributes": {
+diff --git a/custom_components/panel_assistant/translations/it.json b/custom_components/panel_assistant/translations/it.json
+index 94cebe3..b83e184 100644
+--- a/custom_components/panel_assistant/translations/it.json
++++ b/custom_components/panel_assistant/translations/it.json
+@@ -637,6 +637,22 @@
+           }
+         }
+       },
++      "input": {
++        "name": "Ingresso {index}",
++        "state_attributes": {
++          "unknown_reason": {
++            "name": "Motivo",
++            "state": {
++              "waiting": "In attesa della prima lettura",
++              "not_shared": "Non condiviso dal pannello",
++              "not_readable": "Il pannello non riesce a leggerlo",
++              "not_on_wifi": "Non connesso tramite Wi-Fi",
++              "turned_off": "Disattivato",
++              "not_ready": "Non pronto"
++            }
++          }
++        }
++      },
+       "usb_debugging": {
+         "name": "Debug USB",
+         "state_attributes": {
+diff --git a/custom_components/panel_assistant/translations/nl.json b/custom_components/panel_assistant/translations/nl.json
+index 57c1d43..1549c35 100644
+--- a/custom_components/panel_assistant/translations/nl.json
++++ b/custom_components/panel_assistant/translations/nl.json
+@@ -632,6 +632,22 @@
+           }
+         }
+       },
++      "input": {
++        "name": "Ingang {index}",
++        "state_attributes": {
++          "unknown_reason": {
++            "name": "Reden",
++            "state": {
++              "waiting": "Wacht op de eerste meting",
++              "not_shared": "Niet gedeeld door het paneel",
++              "not_readable": "Het paneel kan dit niet uitlezen",
++              "not_on_wifi": "Niet verbonden via Wi-Fi",
++              "turned_off": "Uitgeschakeld",
++              "not_ready": "Niet gereed"
++            }
++          }
++        }
++      },
+       "usb_debugging": {
+         "name": "USB-foutopsporing",
+         "state_attributes": {
+diff --git a/custom_components/panel_assistant/translations/pl.json b/custom_components/panel_assistant/translations/pl.json
+index afbbdbc..f54154a 100644
+--- a/custom_components/panel_assistant/translations/pl.json
++++ b/custom_components/panel_assistant/translations/pl.json
+@@ -632,6 +632,22 @@
+           }
+         }
+       },
++      "input": {
++        "name": "Wejście {index}",
++        "state_attributes": {
++          "unknown_reason": {
++            "name": "Powód",
++            "state": {
++              "waiting": "Oczekiwanie na pierwszy odczyt",
++              "not_shared": "Panel tego nie udostępnia",
++              "not_readable": "Panel nie może tego odczytać",
++              "not_on_wifi": "Brak połączenia przez Wi-Fi",
++              "turned_off": "Wyłączone",
++              "not_ready": "Niegotowe"
++            }
++          }
++        }
++      },
+       "usb_debugging": {
+         "name": "Debugowanie USB",
+         "state_attributes": {
+diff --git a/custom_components/panel_assistant/translations/pt-BR.json b/custom_components/panel_assistant/translations/pt-BR.json
+index 9d5e336..19faf62 100644
+--- a/custom_components/panel_assistant/translations/pt-BR.json
++++ b/custom_components/panel_assistant/translations/pt-BR.json
+@@ -249,6 +249,22 @@
+           }
+         }
+       },
++      "input": {
++        "name": "Entrada {index}",
++        "state_attributes": {
++          "unknown_reason": {
++            "name": "Motivo",
++            "state": {
++              "waiting": "Aguardando a primeira leitura",
++              "not_shared": "Não compartilhado pelo painel",
++              "not_readable": "O painel não consegue ler",
++              "not_on_wifi": "Não conectado via Wi-Fi",
++              "turned_off": "Desativado",
++              "not_ready": "Não está pronto"
++            }
++          }
++        }
++      },
+       "usb_debugging": {
+         "name": "Depuração USB",
+         "state_attributes": {
+diff --git a/custom_components/panel_assistant/translations/uk.json b/custom_components/panel_assistant/translations/uk.json
+index da4fbd7..712a4db 100644
+--- a/custom_components/panel_assistant/translations/uk.json
++++ b/custom_components/panel_assistant/translations/uk.json
+@@ -632,6 +632,22 @@
+           }
+         }
+       },
++      "input": {
++        "name": "Вхід {index}",
++        "state_attributes": {
++          "unknown_reason": {
++            "name": "Причина",
++            "state": {
++              "waiting": "Очікування першого вимірювання",
++              "not_shared": "Панель не надає цих даних",
++              "not_readable": "Панель не може це зчитати",
++              "not_on_wifi": "Не підключено через Wi-Fi",
++              "turned_off": "Вимкнено",
++              "not_ready": "Не готово"
++            }
++          }
++        }
++      },
+       "usb_debugging": {
+         "name": "Налагодження USB",
+         "state_attributes": {
+diff --git a/custom_components/panel_assistant/translations/zh-Hans.json b/custom_components/panel_assistant/translations/zh-Hans.json
+index 32b10ee..2773a58 100644
+--- a/custom_components/panel_assistant/translations/zh-Hans.json
++++ b/custom_components/panel_assistant/translations/zh-Hans.json
+@@ -637,6 +637,22 @@
+           }
+         }
+       },
++      "input": {
++        "name": "输入 {index}",
++        "state_attributes": {
++          "unknown_reason": {
++            "name": "原因",
++            "state": {
++              "waiting": "正在等待首次读数",
++              "not_shared": "面板未共享",
++              "not_readable": "面板无法读取",
++              "not_on_wifi": "未通过 Wi-Fi 连接",
++              "turned_off": "已关闭",
++              "not_ready": "未就绪"
++            }
++          }
++        }
++      },
+       "usb_debugging": {
+         "name": "USB 调试",
+         "state_attributes": {

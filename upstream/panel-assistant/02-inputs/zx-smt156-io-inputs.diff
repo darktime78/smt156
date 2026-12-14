@@ -1,0 +1,718 @@
+diff --git a/app/src/main/assets/device-profiles/zx-smt156.yaml b/app/src/main/assets/device-profiles/zx-smt156.yaml
+index 17e4b073c..f6af29b7e 100644
+--- a/app/src/main/assets/device-profiles/zx-smt156.yaml
++++ b/app/src/main/assets/device-profiles/zx-smt156.yaml
+@@ -1,6 +1,6 @@
+ schema: 2
+ id: zx-smt156
+-version: 3.2.0
++version: 3.3.0
+ display_name: ZX-SMT156 / RK3566_T
+ soc_class: Rockchip rk3566
+ soc:
+@@ -27,8 +27,9 @@ metadata:
+       Room climate is an optional enhanced capability; its scaling is evidence-backed but still awaits
+       reporter comparison with the vendor UI.
+     - >-
+-      Relays use the vendor /dev/gpio_control ioctl (relay 1 = GPIO 3, relay 2 = GPIO 2) and only on a live
+-      ZX-SMT156 build string; the IO-1/IO-2 dry-contact inputs (GPIO 0 and 1) are not exposed yet.
++      Relays and the IO-1/IO-2 dry-contact inputs use the vendor /dev/gpio_control ioctl (relay 1 = GPIO 3,
++      relay 2 = GPIO 2, input 1 = GPIO 0, input 2 = GPIO 1) and only on a live ZX-SMT156 build string. Inputs
++      are sampled every 200 ms and report the line level as read; IO-1/IO-2 are not offered as outputs.
+     - Without the root helper, the optional room-climate reader needs locally approved enhanced access.
+     - >-
+       The reported installation had no app-accessible su; USB adb-root, vendor engineering, and persistent
+@@ -75,6 +76,9 @@ hardware:
+   relay_gpio_control:
+     - 3
+     - 2
++  input_gpio_control:
++    - 0
++    - 1
+ sensors:
+   light_technology: Ambient light
+   # The GXHT30 vendor driver uses the helper's exact CHT8305-compatible centi-unit input route.
+diff --git a/app/src/main/kotlin/io/panelassistant/android/PanelStateCore.kt b/app/src/main/kotlin/io/panelassistant/android/PanelStateCore.kt
+index c92f5c4cb..0b6289ad9 100644
+--- a/app/src/main/kotlin/io/panelassistant/android/PanelStateCore.kt
++++ b/app/src/main/kotlin/io/panelassistant/android/PanelStateCore.kt
+@@ -367,6 +367,7 @@ internal class PanelStateCore(
+                 networkAdb = adb.available(),
+                 relays = relay.count(),
+                 buttonLeds = relay.ledCount(),
++                inputs = relay.inputCount(),
+             )
+             val observation = capabilityShape.observe(live)
+             // capabilityChannelLock serializes this compound keys/register operation; StateConverger
+@@ -415,6 +416,12 @@ internal class PanelStateCore(
+                     else relay.ledRead(n - 1)?.let { known(if (it) "ON" else "OFF") } ?: known("unknown")
+                 }
+             }
++            for (n in 1..observation.possible.inputs) {
++                register("input$n") {
++                    if (capabilityShape.current().live.inputs < n) known("unknown")
++                    else relay.inputRead(n)?.let { known(if (it) "ON" else "OFF") } ?: known("unknown")
++                }
++            }
+             observation
+         }
+ 
+@@ -440,6 +447,38 @@ internal class PanelStateCore(
+             if (buttonSubscription == null) {
+                 buttonSubscription = ButtonBus.subscribe { event -> publishButton(event) }
+             }
++            startInputSampler()
++        }
++    }
++
++    // Dry-contact inputs change on their own and the gpio_control ioctl has no notification, so a sampler
++    // reads them and reconciles each input whose level changed. Started only on a board with reviewed inputs.
++    private val inputSampler = AtomicReference<Thread?>()
++
++    private fun startInputSampler() {
++        if (!relay.inputsDeclared() || inputSampler.get() != null) return
++        val worker = Thread({ sampleInputs() }, "gpio-inputs").apply { isDaemon = true }
++        if (inputSampler.compareAndSet(null, worker)) worker.start()
++    }
++
++    private fun sampleInputs() {
++        val last = HashMap<Int, Boolean?>()
++        try {
++            while (lifecycle.isOpen() && !Thread.currentThread().isInterrupted) {
++                for (n in 1..relay.inputCount()) {
++                    val level = relay.inputRead(n)
++                    if (!last.containsKey(n) || last[n] != level) {
++                        last[n] = level
++                        Log.d(TAG, "input$n level=${level ?: "unreadable"}")
++                        lifecycle.runIfOpen(Unit) { reconcile("input$n") }
++                    }
++                }
++                Thread.sleep(INPUT_SAMPLE_MS)
++            }
++        } catch (_: InterruptedException) {
++            // stop() ends the sampler.
++        } catch (e: Exception) {
++            Log.w(TAG, "input sampler stopped", e)
+         }
+     }
+ 
+@@ -954,17 +993,20 @@ internal class PanelStateCore(
+         val lifecycleDrained = lifecycle.awaitDrained(deadline)
+         val stateDrained = converger.closeAndDrain(deadline)
+         val haLinkDrained = haLinkResolutionThread.get().interruptAndJoin(deadline)
++        val inputsDrained = inputSampler.get().interruptAndJoin(deadline)
+         buttonSubscription?.close()
+         buttonSubscription = null
+-        val drained = lifecycleDrained && stateDrained && haLinkDrained
++        val drained = lifecycleDrained && stateDrained && haLinkDrained && inputsDrained
+         if (!drained) {
+-            Log.w(TAG, "state core did not drain (lifecycle=$lifecycleDrained state=$stateDrained haLink=$haLinkDrained)")
++            Log.w(TAG, "state core did not drain (lifecycle=$lifecycleDrained state=$stateDrained haLink=$haLinkDrained inputs=$inputsDrained)")
+         }
+         return drained
+     }
+ 
+     companion object {
+         private const val TAG = "ha-paneld/state"
++        /** How often dry-contact inputs are read: a press is seen within this, at one ioctl per input. */
++        private const val INPUT_SAMPLE_MS = 200L
+         internal const val MEDIA_CHANNEL = "media"
+         /** The hardware button event channel: no state, only `report_event`. */
+         internal const val BUTTON_EVENT_CHANNEL = "button"
+@@ -1112,6 +1154,7 @@ internal data class CapabilityChannels(
+     val networkAdb: Boolean = false,
+     val relays: Int = 0,
+     val buttonLeds: Int = 0,
++    val inputs: Int = 0,
+ ) {
+     fun keys(): Set<String> = buildSet {
+         if (zigbee) add("zigbee_router")
+@@ -1119,6 +1162,7 @@ internal data class CapabilityChannels(
+         if (networkAdb) add("network_adb")
+         for (n in 1..relays) add("relay$n")
+         for (n in 1..buttonLeds) add("button_led$n")
++        for (n in 1..inputs) add("input$n")
+     }
+ }
+ 
+@@ -1144,6 +1188,11 @@ internal data class CapabilityObservation(
+                 add("button_led$n")
+             }
+         }
++        if (live.inputs != previousLive.inputs) {
++            for (n in minOf(live.inputs, previousLive.inputs) + 1..maxOf(live.inputs, previousLive.inputs)) {
++                add("input$n")
++            }
++        }
+     }
+ }
+ 
+@@ -1169,6 +1218,7 @@ internal class CapabilityShape(private val maxDynamicChannels: Int = 64) {
+             networkAdb = capabilities.networkAdb,
+             relays = capabilities.relays.coerceIn(0, maxDynamicChannels),
+             buttonLeds = capabilities.buttonLeds.coerceIn(0, maxDynamicChannels),
++            inputs = capabilities.inputs.coerceIn(0, maxDynamicChannels),
+         )
+         val nextPossible = CapabilityChannels(
+             zigbee = possible.zigbee || live.zigbee,
+@@ -1176,6 +1226,7 @@ internal class CapabilityShape(private val maxDynamicChannels: Int = 64) {
+             networkAdb = possible.networkAdb || live.networkAdb,
+             relays = maxOf(possible.relays, live.relays),
+             buttonLeds = maxOf(possible.buttonLeds, live.buttonLeds),
++            inputs = maxOf(possible.inputs, live.inputs),
+         )
+         val grew = nextPossible != possible
+         possible = nextPossible
+diff --git a/app/src/main/kotlin/io/panelassistant/android/PaneldService.kt b/app/src/main/kotlin/io/panelassistant/android/PaneldService.kt
+index 2771d7d46..3d5f2ea8e 100644
+--- a/app/src/main/kotlin/io/panelassistant/android/PaneldService.kt
++++ b/app/src/main/kotlin/io/panelassistant/android/PaneldService.kt
+@@ -1336,6 +1336,7 @@ class PaneldService : Service() {
+         val zigbee: ZigbeeObservation,
+         val relayCount: Int,
+         val buttonLedCount: Int,
++        val inputCount: Int,
+     )
+ 
+     private fun observeManagementControllers(privilege: PrivilegedRouteObservation): ManagementControllerObservation {
+@@ -1359,6 +1360,7 @@ class PaneldService : Service() {
+             zigbee = controls.zigbee.observe(includeRole = true),
+             relayCount = controls.relay.count(),
+             buttonLedCount = controls.relay.ledCount(),
++            inputCount = controls.relay.inputCount(),
+         )
+     }
+ 
+@@ -1601,6 +1603,7 @@ class PaneldService : Service() {
+                 } ?: (profile.zigbeeGatewayDir != null && zigbeePresence.get() == true),
+                 relays = controllers?.relayCount ?: controls.relay.count(),
+                 buttonLeds = controllers?.buttonLedCount ?: controls.relay.ledCount(),
++                inputs = controllers?.inputCount ?: controls.relay.inputCount(),
+                 hasSystemDarkMode = Build.VERSION.SDK_INT >= 29,   // Android 10+ has the system dark/light setting
+                 hasSpeaker = profile.hasSpeaker,
+                 canInstallVerifiedApps = typedShellControlReady,
+diff --git a/app/src/main/kotlin/io/panelassistant/android/config/SettingSpec.kt b/app/src/main/kotlin/io/panelassistant/android/config/SettingSpec.kt
+index 10cbaf331..eae309629 100644
+--- a/app/src/main/kotlin/io/panelassistant/android/config/SettingSpec.kt
++++ b/app/src/main/kotlin/io/panelassistant/android/config/SettingSpec.kt
+@@ -107,6 +107,8 @@ data class Capabilities(
+     val canPersistUsbAdb: Boolean = false,
+     val relays: Int = 0,
+     val buttonLeds: Int = 0,
++    /** Confirmed dry-contact inputs (ZX-SMT156 IO-1/IO-2), reported as binary sensors. */
++    val inputs: Int = 0,
+     // Android 10+ ships a system-wide dark/light setting; panels that have it follow the OS and hide
+     // ha-paneld's own dark_mode toggle (Android 9- panels have no such control, so ours fills the gap).
+     val hasSystemDarkMode: Boolean = false,
+diff --git a/app/src/main/kotlin/io/panelassistant/android/control/RelayController.kt b/app/src/main/kotlin/io/panelassistant/android/control/RelayController.kt
+index addb884ee..a1be0ac7a 100644
+--- a/app/src/main/kotlin/io/panelassistant/android/control/RelayController.kt
++++ b/app/src/main/kotlin/io/panelassistant/android/control/RelayController.kt
+@@ -68,6 +68,10 @@ class RelayController(
+     // Relays on the vendor /dev/gpio_control ioctl (SMT97T, ZX-SMT156), relay 1 first. Exclusive with relay classes.
+     // Driven only on the reviewed board whose live build string names it, whatever profile declares them.
+     private val gpioRelays: List<Int> = profile.relayGpioControl.takeIf { GpioControlRelays.boardMatches(it, buildDevice(), buildDisplay()) }.orEmpty()
++    // Dry-contact inputs on the same ioctl (ZX-SMT156 IO-1/IO-2), input 1 first. Only read, never driven, and
++    // only on the reviewed board whose live build string names it.
++    private val gpioInputs: List<Int> = profile.inputGpioControl.takeIf { GpioControlRelays.inputBoardMatches(it, buildDevice(), buildDisplay()) }.orEmpty()
++    @Volatile private var resolvedInputCount: Int? = if (gpioInputs.isEmpty()) 0 else null
+ 
+     @Volatile private var resolvedBase: String? = null
+     private var directRelays = false
+@@ -237,6 +241,28 @@ class RelayController(
+         }
+     }
+ 
++    /** Whether this board has reviewed dry-contact inputs at all, before the node is probed. */
++    fun inputsDeclared(): Boolean = gpioInputs.isNotEmpty()
++
++    /**
++     * Number of confirmed dry-contact inputs: offered only once the node is usable and every input reads a
++     * state (fail closed, like the gpio_control relays); 0 while that is not proven, so the next call retries.
++     */
++    fun inputCount(): Int {
++        resolvedInputCount?.let { return it }
++        if (gpioControl.available() && gpioInputs.all { gpioControl.read(it) != null }) {
++            resolvedInputCount = gpioInputs.size
++            return gpioInputs.size
++        }
++        return 0
++    }
++
++    /** Level of input [n] (1-based): true when the line reads high; null when it cannot be read. */
++    fun inputRead(n: Int): Boolean? {
++        if (n !in 1..inputCount()) return null
++        return gpioControl.read(gpioInputs[n - 1])
++    }
++
+     /** Current state of relay [n], retaining the legacy false fallback for existing callers. */
+     fun get(n: Int): Boolean = read(n) == true
+ 
+diff --git a/app/src/main/kotlin/io/panelassistant/android/device/DeviceProfile.kt b/app/src/main/kotlin/io/panelassistant/android/device/DeviceProfile.kt
+index 620388d95..c1e55fba3 100644
+--- a/app/src/main/kotlin/io/panelassistant/android/device/DeviceProfile.kt
++++ b/app/src/main/kotlin/io/panelassistant/android/device/DeviceProfile.kt
+@@ -202,6 +202,9 @@ interface DeviceProfile {
+     /** GPIOs of relays switched through `/dev/gpio_control`, relay 1 first; empty when none. */
+     val relayGpioControl: List<Int> get() = emptyList()
+ 
++    /** GPIOs of dry-contact inputs read through `/dev/gpio_control`, input 1 first; empty when none. */
++    val inputGpioControl: List<Int> get() = emptyList()
++
+     /** First GPIO number of the button-LED block (e.g. 147 on the S9E), or null if none. */
+     val buttonLedGpioBase: Int?
+ 
+diff --git a/app/src/main/kotlin/io/panelassistant/android/device/profile/DataDeviceProfile.kt b/app/src/main/kotlin/io/panelassistant/android/device/profile/DataDeviceProfile.kt
+index 06cfc9444..01d9201d3 100644
+--- a/app/src/main/kotlin/io/panelassistant/android/device/profile/DataDeviceProfile.kt
++++ b/app/src/main/kotlin/io/panelassistant/android/device/profile/DataDeviceProfile.kt
+@@ -73,6 +73,7 @@ class DataDeviceProfile internal constructor(
+     override val relayBaseFallbacks = document.hardware.relayBaseFallbacks
+     override val relayCount = document.hardware.relayCount
+     override val relayGpioControl = document.hardware.relayGpioControl
++    override val inputGpioControl = document.hardware.inputGpioControl
+     override val buttonLedGpioBase = document.hardware.buttonLedGpioBase
+     override val proximityTech = document.sensors.proximityTechnology
+     override val proximityCalibration = document.sensors.proximityCalibration
+diff --git a/app/src/main/kotlin/io/panelassistant/android/device/profile/ProfileDocument.kt b/app/src/main/kotlin/io/panelassistant/android/device/profile/ProfileDocument.kt
+index 6c21e1550..3ac53259d 100644
+--- a/app/src/main/kotlin/io/panelassistant/android/device/profile/ProfileDocument.kt
++++ b/app/src/main/kotlin/io/panelassistant/android/device/profile/ProfileDocument.kt
+@@ -166,6 +166,12 @@ data class ProfileHardware(
+      * board has no relay sysfs class (the Electron SMT97T). Empty when the board has none.
+      */
+     val relayGpioControl: List<Int> = emptyList(),
++    /**
++     * GPIO numbers of dry-contact inputs read through the same `/dev/gpio_control` ioctl
++     * (`hardware.input_gpio_control`), one per input in order: input 1 is the first entry. Read only, never
++     * driven. Empty when the board has none.
++     */
++    val inputGpioControl: List<Int> = emptyList(),
+     val buttonLedGpioBase: Int? = null,
+     val touchClickGain: Float? = null,
+     /**
+diff --git a/app/src/main/kotlin/io/panelassistant/android/device/profile/ProfileMetadata.kt b/app/src/main/kotlin/io/panelassistant/android/device/profile/ProfileMetadata.kt
+index 164bddb09..f89d3a52c 100644
+--- a/app/src/main/kotlin/io/panelassistant/android/device/profile/ProfileMetadata.kt
++++ b/app/src/main/kotlin/io/panelassistant/android/device/profile/ProfileMetadata.kt
+@@ -148,6 +148,7 @@ object ProfileMetadata {
+             field("hardware.relay_base", "path", false, "Preferred supported relay sysfs class."),
+             field("hardware.relay_base_fallbacks", "path[]", false, "Alternative relay sysfs classes."),
+             field("hardware.relay_gpio_control", "integer[]", false, "GPIOs of relays on the vendor /dev/gpio_control ioctl, relay 1 first."),
++            field("hardware.input_gpio_control", "integer[]", false, "GPIOs of dry-contact inputs read through the vendor /dev/gpio_control ioctl, input 1 first."),
+             field("hardware.relay_count", "integer", false, "Relays the board carries, 1 through 16; nodes above it are never offered."),
+             field("hardware.button_led_gpio_base", "integer", false, "First GPIO in a button LED block."),
+             field("hardware.touch_click_gain", "number", false, "Touch-click feedback volume, 0.05 through 1.0."),
+diff --git a/app/src/main/kotlin/io/panelassistant/android/device/profile/ProfileValidator.kt b/app/src/main/kotlin/io/panelassistant/android/device/profile/ProfileValidator.kt
+index 3b86d1c4c..e8ffe349c 100644
+--- a/app/src/main/kotlin/io/panelassistant/android/device/profile/ProfileValidator.kt
++++ b/app/src/main/kotlin/io/panelassistant/android/device/profile/ProfileValidator.kt
+@@ -329,6 +329,19 @@ internal object ProfileValidator {
+                 reject("hardware.relay_gpio_control", "hardware.relay_count must equal the number of relay GPIOs.", "relay-count-matches-gpios")
+             }
+         }
++        document.hardware.inputGpioControl.takeIf { it.isNotEmpty() }?.let { inputs ->
++            // Reading the ioctl is harmless only on pins the board wires as inputs, so the same rule as relays:
++            // reviewed mappings in shipped profiles only.
++            if (!bundled) {
++                reject("hardware.input_gpio_control", "gpio_control inputs are available only in the shipped ZX-SMT156 profile.", "input-gpio-bundled-only")
++            }
++            if (inputs !in GpioControlRelays.REVIEWED_INPUT_GPIOS) {
++                reject("hardware.input_gpio_control", "Only the reviewed input mapping is supported: ZX-SMT156 [0, 1].", "input-gpio-unreviewed")
++            }
++            if (inputs.any { it in document.hardware.relayGpioControl }) {
++                reject("hardware.input_gpio_control", "A GPIO cannot be both a relay and an input.", "input-gpio-relay-overlap")
++            }
++        }
+         document.hardware.buttonLedGpioBase?.let { if (it !in 0..4092) reject("hardware.button_led_gpio_base", "GPIO block base must be between 0 and 4092.", "gpio-block-base-range") }
+         document.sensors.proximityGpio?.let {
+             if (it !in 0..4095) reject("sensors.proximity_gpio", "GPIO must be between 0 and 4095.", "gpio-range")
+@@ -516,7 +529,7 @@ internal object ProfileValidator {
+ 
+     fun risks(document: ProfileDocument, overridesBundled: Boolean): Set<ProfileRisk> = buildSet {
+         if (document.platform.appCanSu || document.hardware.screenOff != "brightness-zero" || document.requires.drivers.any { ProfileMetadata.drivers.find { d -> d.id == it }?.privileged == true }) add(ProfileRisk.ROOT_PATHS)
+-        if (document.hardware.relayBase != null || document.hardware.relayBaseFallbacks.isNotEmpty() || document.hardware.relayGpioControl.isNotEmpty() || document.hardware.buttonLedGpioBase != null || document.sensors.proximityGpio != null) add(ProfileRisk.RELAY_OR_GPIO_WRITES)
++        if (document.hardware.relayBase != null || document.hardware.relayBaseFallbacks.isNotEmpty() || document.hardware.relayGpioControl.isNotEmpty() || document.hardware.inputGpioControl.isNotEmpty() || document.hardware.buttonLedGpioBase != null || document.sensors.proximityGpio != null) add(ProfileRisk.RELAY_OR_GPIO_WRITES)
+         if (document.input.evdevButtons.any { it.deviceName == null }) add(ProfileRisk.EVDEV_READ)
+         if (document.input.evdevButtons.any { it.grab }) add(ProfileRisk.EVDEV_GRAB)
+         if (document.provisioning.packages.any { it.importance == ProfileProvisioningImportance.RECOMMENDED }) {
+@@ -535,7 +548,8 @@ internal object ProfileValidator {
+         add("screen.${document.hardware.screenOff}")
+         if (document.hardware.zigbeeGatewayDir != null) add("radio.siliconlabs-host")
+         if (document.hardware.relayBase != null || document.hardware.relayBaseFallbacks.isNotEmpty()) add("relay.sysfs")
+-        if (document.hardware.relayGpioControl.isNotEmpty()) add("relay.gpio-control")
++        // Inputs are read through the same ioctl driver as the relays.
++        if (document.hardware.relayGpioControl.isNotEmpty() || document.hardware.inputGpioControl.isNotEmpty()) add("relay.gpio-control")
+         if (document.hardware.buttonLedGpioBase != null) add("relay.gpio-button-led")
+         if (document.hardware.hasButtonBacklight) add("input.button-backlight")
+         if (document.sensors.proximityTechnology != null || document.sensors.lightTechnology != null) add("sensor.android")
+diff --git a/app/src/main/kotlin/io/panelassistant/android/device/profile/ProfileYaml.kt b/app/src/main/kotlin/io/panelassistant/android/device/profile/ProfileYaml.kt
+index d89d6ba93..4f38a0162 100644
+--- a/app/src/main/kotlin/io/panelassistant/android/device/profile/ProfileYaml.kt
++++ b/app/src/main/kotlin/io/panelassistant/android/device/profile/ProfileYaml.kt
+@@ -196,7 +196,7 @@ private class SchemaReader(private val issues: MutableList<ProfileIssue>) {
+         val vendorService = map(launcher["vendor_service"], "platform.launcher.vendor_service", setOf("activity", "port"))
+         val hardware = map(root["hardware"], "hardware", setOf(
+             "led", "screen_off", "has_button_backlight", "local_wake", "zigbee_gateway_dir", "relay_base",
+-            "relay_base_fallbacks", "relay_count", "relay_gpio_control", "button_led_gpio_base", "touch_click_gain", "camera", "microphone", "speaker",
++            "relay_base_fallbacks", "relay_count", "relay_gpio_control", "input_gpio_control", "button_led_gpio_base", "touch_click_gain", "camera", "microphone", "speaker",
+             "camera_lens_offset_px", "backlight", "button_backlight", "microphone_capture",
+         ), required = true).orEmpty()
+         val led = map(hardware["led"], "hardware.led", setOf("mechanism", "transfer", "gamma", "points", "floor", "count"), required = true).orEmpty()
+@@ -327,6 +327,7 @@ private class SchemaReader(private val issues: MutableList<ProfileIssue>) {
+                 relayBaseFallbacks = stringList(hardware["relay_base_fallbacks"], "hardware.relay_base_fallbacks"),
+                 relayCount = integer(hardware, "relay_count", "hardware"),
+                 relayGpioControl = intList(hardware["relay_gpio_control"], "hardware.relay_gpio_control"),
++                inputGpioControl = intList(hardware["input_gpio_control"], "hardware.input_gpio_control"),
+                 buttonLedGpioBase = integer(hardware, "button_led_gpio_base", "hardware"),
+                 touchClickGain = float(hardware, "touch_click_gain", "hardware"),
+                 cameraDeclared = boolean(hardware, "camera", "hardware"),
+@@ -833,6 +834,7 @@ internal fun ProfileDocument.toYamlMap(): Map<String, Any?> = linkedMapOf(
+         "relay_base_fallbacks" to hardware.relayBaseFallbacks.takeIf { it.isNotEmpty() },
+         "relay_count" to hardware.relayCount,
+         "relay_gpio_control" to hardware.relayGpioControl.takeIf { it.isNotEmpty() },
++        "input_gpio_control" to hardware.inputGpioControl.takeIf { it.isNotEmpty() },
+         "button_led_gpio_base" to hardware.buttonLedGpioBase,
+         "touch_click_gain" to hardware.touchClickGain,
+         "camera" to hardware.cameraDeclared,
+diff --git a/app/src/main/kotlin/io/panelassistant/android/hardware/GpioControlRelays.kt b/app/src/main/kotlin/io/panelassistant/android/hardware/GpioControlRelays.kt
+index c38b728bd..9c407e199 100644
+--- a/app/src/main/kotlin/io/panelassistant/android/hardware/GpioControlRelays.kt
++++ b/app/src/main/kotlin/io/panelassistant/android/hardware/GpioControlRelays.kt
+@@ -1,6 +1,6 @@
+ package io.panelassistant.android.hardware
+ 
+-/** Reviewed board mappings for relays on the vendor `/dev/gpio_control` ioctl. */
++/** Reviewed board mappings for relays and dry-contact inputs on the vendor `/dev/gpio_control` ioctl. */
+ object GpioControlRelays {
+     /** Electron SMT97T: relay 1 is GPIO 4 and relay 2 is GPIO 5 (ha-integration #37). */
+     val SMT97_GPIOS: List<Int> = listOf(4, 5)
+@@ -12,19 +12,33 @@ object GpioControlRelays {
+      */
+     val SMT156_GPIOS: List<Int> = listOf(3, 2)
+ 
+-    private data class Board(val gpios: List<Int>, val device: String, val buildPrefix: String)
++    /**
++     * ZX-SMT156 dry-contact inputs: input 1 (terminal IO-1) is GPIO 0 and input 2 (IO-2) is GPIO 1, from the
++     * same vendor document. They are only read, never driven.
++     */
++    val SMT156_INPUT_GPIOS: List<Int> = listOf(0, 1)
++
++    private data class Board(
++        val gpios: List<Int>,
++        val device: String,
++        val buildPrefix: String,
++        val inputs: List<Int> = emptyList(),
++    )
+ 
+     // Both boards report Build.DEVICE rk3566_t; only the build string names them (ZX-SMT97-R..., ZX-SMT156-R...).
+     // The trailing hyphen keeps a ZX-SMT970 or ZX-SMT1560 build out. A mapping is honoured only on its own
+     // board, so neither panel can drive the other's pins.
+     private val BOARDS: List<Board> = listOf(
+         Board(SMT97_GPIOS, "rk3566_t", "zx-smt97-"),
+-        Board(SMT156_GPIOS, "rk3566_t", "zx-smt156-"),
++        Board(SMT156_GPIOS, "rk3566_t", "zx-smt156-", inputs = SMT156_INPUT_GPIOS),
+     )
+ 
+     /** The mappings a shipped profile may declare. */
+     val REVIEWED_GPIOS: Set<List<Int>> = BOARDS.mapTo(linkedSetOf()) { it.gpios }
+ 
++    /** The input mappings a shipped profile may declare. */
++    val REVIEWED_INPUT_GPIOS: Set<List<Int>> = BOARDS.filter { it.inputs.isNotEmpty() }.mapTo(linkedSetOf()) { it.inputs }
++
+     /** True when [gpios] is a reviewed mapping and the live [device] and [buildDisplay] are that board's. */
+     fun boardMatches(gpios: List<Int>, device: String, buildDisplay: String): Boolean =
+         BOARDS.any {
+@@ -32,4 +46,12 @@ object GpioControlRelays {
+                 device.lowercase() == it.device &&
+                 buildDisplay.lowercase().startsWith(it.buildPrefix)
+         }
++
++    /** True when [inputs] is a reviewed input mapping and the live [device] and [buildDisplay] are that board's. */
++    fun inputBoardMatches(inputs: List<Int>, device: String, buildDisplay: String): Boolean =
++        inputs.isNotEmpty() && BOARDS.any {
++            it.inputs == inputs &&
++                device.lowercase() == it.device &&
++                buildDisplay.lowercase().startsWith(it.buildPrefix)
++        }
+ }
+diff --git a/app/src/main/kotlin/io/panelassistant/android/panelassistant/PanelAssistantChannelCatalog.kt b/app/src/main/kotlin/io/panelassistant/android/panelassistant/PanelAssistantChannelCatalog.kt
+index a43489432..8499e9603 100644
+--- a/app/src/main/kotlin/io/panelassistant/android/panelassistant/PanelAssistantChannelCatalog.kt
++++ b/app/src/main/kotlin/io/panelassistant/android/panelassistant/PanelAssistantChannelCatalog.kt
+@@ -81,7 +81,7 @@ internal object PanelAssistantChannelCatalog {
+     )
+ 
+ 
+-    private val FAMILY = Regex("^(relay|button_led)([1-9][0-9]*)$")
++    private val FAMILY = Regex("^(relay|button_led|input)([1-9][0-9]*)$")
+ 
+     private val registryByChannel: Map<String, SettingSpec> by lazy {
+         SettingsRegistry.haCapable().associateBy { requireNotNull(it.ha).channel }
+@@ -101,6 +101,18 @@ internal object PanelAssistantChannelCatalog {
+     private fun build(wire: String): PanelAssistantChannelDescriptor? {
+         FAMILY.matchEntire(wire)?.let { match ->
+             val family = match.groupValues[1]
++            if (family == "input") {
++                // A dry-contact input: read only, on when the line reads high.
++                return PanelAssistantChannelDescriptor(
++                    channel = wire,
++                    platform = "binary_sensor",
++                    translationKey = family,
++                    uniqueSuffix = wire,
++                    kind = PanelAssistantValueKind.BOOLEAN,
++                    family = family,
++                    index = match.groupValues[2].toInt(),
++                )
++            }
+             val relay = family == "relay"
+             return PanelAssistantChannelDescriptor(
+                 channel = wire,
+diff --git a/app/src/test/kotlin/io/panelassistant/android/control/ZxSmt156InputTest.kt b/app/src/test/kotlin/io/panelassistant/android/control/ZxSmt156InputTest.kt
+new file mode 100644
+index 000000000..92ae4c3f6
+--- /dev/null
++++ b/app/src/test/kotlin/io/panelassistant/android/control/ZxSmt156InputTest.kt
+@@ -0,0 +1,148 @@
++package io.panelassistant.android.control
++
++import io.panelassistant.android.BuildConfig
++import io.panelassistant.android.device.profile.BundledProfileFixtures
++import io.panelassistant.android.device.profile.DeviceFacts
++import io.panelassistant.android.device.profile.ProfilePreferences
++import io.panelassistant.android.device.profile.ProfileValidator
++import io.panelassistant.android.device.profile.ProfileYaml
++import io.panelassistant.android.device.profile.ResolvedProfile
++import io.panelassistant.android.device.profile.RuntimeProfileRegistry
++import io.panelassistant.android.hardware.GpioControl
++import io.panelassistant.android.hardware.GpioControlRelays
++import io.panelassistant.android.testsupport.scratchDirectory
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * The ZX-SMT156 IO-1/IO-2 dry-contact inputs are GPIO 0 and 1 on the same /dev/gpio_control ioctl as its
++ * relays. They are only read, and only on a live ZX-SMT156 build string.
++ */
++class ZxSmt156InputTest {
++
++    @Test fun smt156BuildStringGetsTwoInputsOnGpio0And1() {
++        val gpio = FakeGpio()
++        val relay = controller(SMT156.buildDisplay, gpio)
++        assertTrue(relay.inputsDeclared())
++        assertEquals(2, relay.inputCount())
++        gpio.state[0] = true
++        assertEquals(true, relay.inputRead(1))
++        assertEquals(false, relay.inputRead(2))
++        gpio.state[1] = true
++        assertEquals(true, relay.inputRead(2))
++        assertNull(relay.inputRead(0))
++        assertNull(relay.inputRead(3))
++        assertTrue("inputs are never driven", gpio.writes.isEmpty())
++        // The relays are unchanged by the inputs.
++        assertEquals(2, relay.count())
++    }
++
++    @Test fun otherRk3566BuildsGetNoInputsAndReadNothing() {
++        for (live in listOf("", "rk3566_t-userdebug 13", "ZX-SMT1560-R1", "zx-smt156", "ZX-SMT97-R128V1.2A")) {
++            val gpio = FakeGpio()
++            val relay = controller(live, gpio)
++            assertFalse(live, relay.inputsDeclared())
++            assertEquals(live, 0, relay.inputCount())
++            assertNull(relay.inputRead(1))
++            assertTrue(live, gpio.reads.none { it in setOf(0, 1) })
++        }
++    }
++
++    // Fail closed: no inputs while the node is unusable or a line cannot be read; the next call retries.
++    @Test fun inputsAreOfferedOnlyOnceEveryLineReads() {
++        val gpio = FakeGpio().apply { unreadable += 1 }
++        val relay = controller(SMT156.buildDisplay, gpio)
++        assertEquals(0, relay.inputCount())
++        assertNull(relay.inputRead(1))
++        gpio.unreadable.clear()
++        assertEquals(2, relay.inputCount())
++        gpio.unreadable += 0
++        assertNull("a line that stops reading is unknown, not off", relay.inputRead(1))
++    }
++
++    @Test fun inputMappingIsBoundToItsBoard() {
++        assertTrue(GpioControlRelays.inputBoardMatches(listOf(0, 1), "rk3566_t", "ZX-SMT156-R128V1.2B"))
++        assertFalse(GpioControlRelays.inputBoardMatches(listOf(1, 0), "rk3566_t", "ZX-SMT156-R128V1.2B"))
++        assertFalse(GpioControlRelays.inputBoardMatches(listOf(0, 1), "rk3566_t", "ZX-SMT97-R128V1.2A"))
++        assertFalse(GpioControlRelays.inputBoardMatches(listOf(0, 1), "rk3568_r", "ZX-SMT156-R128V1.2B"))
++        assertFalse(GpioControlRelays.inputBoardMatches(emptyList(), "rk3566_t", "ZX-SMT156-R128V1.2B"))
++        assertEquals(setOf(listOf(0, 1)), GpioControlRelays.REVIEWED_INPUT_GPIOS)
++    }
++
++    @Test fun theShippedInputMappingValidatesAndAlteredOnesDoNot() {
++        val shipped = BundledProfileFixtures.bundledById.getValue("zx-smt156")
++        assertEquals(listOf(0, 1), shipped.document.hardware.inputGpioControl)
++        assertTrue(ProfileValidator.validate(shipped.document, BuildConfig.VERSION_NAME, bundled = true).none { it.path == "hardware.input_gpio_control" })
++        for (mapping in listOf("    - 1\n    - 0", "    - 0\n    - 3", "    - 0", "    - 4\n    - 5")) {
++            val altered = shipped.rawYaml.replace("  input_gpio_control:\n    - 0\n    - 1", "  input_gpio_control:\n$mapping")
++            assertTrue(altered != shipped.rawYaml)
++            val document = requireNotNull(ProfileYaml.parse(altered).document)
++            val issues = ProfileValidator.validate(document, BuildConfig.VERSION_NAME, bundled = true)
++            assertTrue("$mapping $issues", issues.any { it.path == "hardware.input_gpio_control" })
++        }
++        // An imported copy, even of the reviewed mapping, never reads these lines.
++        val imported = requireNotNull(ProfileYaml.parse(shipped.rawYaml.replace("id: zx-smt156", "id: imported-smt156")).document)
++        assertTrue(ProfileValidator.validate(imported, BuildConfig.VERSION_NAME, bundled = false).any { it.path == "hardware.input_gpio_control" })
++    }
++
++    @Test fun theInputMappingSurvivesAWriteAndReadBack() {
++        val shipped = BundledProfileFixtures.bundledById.getValue("zx-smt156")
++        val written = ProfileYaml.serialize(shipped.document)
++        assertEquals(listOf(0, 1), requireNotNull(ProfileYaml.parse(written).document).hardware.inputGpioControl)
++    }
++
++    private fun controller(live: String, gpio: FakeGpio): RelayController =
++        RelayController(
++            resolve(DeviceFacts("rk3566_t", "rk3566_t", "", live)).profile,
++            FakeRootShell(),
++            gpioControl = gpio,
++            buildDisplay = { live },
++            buildDevice = { "rk3566_t" },
++        )
++
++    private class FakeGpio : GpioControl {
++        val writes = mutableListOf<Pair<Int, Boolean>>()
++        val reads = mutableListOf<Int>()
++        val state = mutableMapOf<Int, Boolean>()
++        val unreadable = mutableSetOf<Int>()
++        override fun available() = true
++        override fun write(gpio: Int, on: Boolean): Boolean { writes += gpio to on; state[gpio] = on; return true }
++        override fun read(gpio: Int): Boolean? {
++            reads += gpio
++            return if (gpio in unreadable) null else state[gpio] ?: false
++        }
++    }
++
++    private fun resolve(facts: DeviceFacts): ResolvedProfile {
++        val filesDir = scratchDirectory("smt156-input").toFile()
++        return try {
++            RuntimeProfileRegistry(
++                filesDir = filesDir,
++                preferences = MemoryPreferences(),
++                bundledLoader = BundledProfileFixtures::rawByName,
++                facts = facts,
++                coreVersion = BuildConfig.VERSION_NAME,
++                clock = { 1_000L },
++            ).resolveForStartup()
++        } finally {
++            filesDir.deleteRecursively()
++        }
++    }
++
++    private class MemoryPreferences : ProfilePreferences {
++        private val values = mutableMapOf<String, Any?>()
++        override fun getString(key: String, default: String): String = values[key] as? String ?: default
++        override fun getLong(key: String, default: Long): Long = values[key] as? Long ?: default
++        override fun put(vararg values: Pair<String, Any?>): Boolean {
++            values.forEach { (key, value) -> if (value == null) this.values.remove(key) else this.values[key] = value }
++            return true
++        }
++    }
++
++    private companion object {
++        val SMT156 = DeviceFacts("rk3566_t", "rk3566_t", "", "ZX-SMT156-R128V1.2B")
++    }
++}
+diff --git a/app/src/test/kotlin/io/panelassistant/android/device/profile/BundledProfileParityTest.kt b/app/src/test/kotlin/io/panelassistant/android/device/profile/BundledProfileParityTest.kt
+index 68d5bfef5..6525baf8a 100644
+--- a/app/src/test/kotlin/io/panelassistant/android/device/profile/BundledProfileParityTest.kt
++++ b/app/src/test/kotlin/io/panelassistant/android/device/profile/BundledProfileParityTest.kt
+@@ -1098,7 +1098,7 @@ class BundledProfileParityTest {
+             "smt1019.yaml" to "ccf23e819f3e5eea79a5f7efab3bfd38331cedfd40b6185f3ced915b4ac845a1",
+             "tpa10.yaml" to "0d7fabc9fff76e7949c4575aec7b75a6e73facf44ac98af928c2ff06280c4d75",
+             "wf1589t.yaml" to "d899f9fce75bcd5dc55f10a546896a0164642ba3e4b93aec0300bbb217bfd0a2",
+-            "zx-smt156.yaml" to "32582111546eb676b09ada07f934e6f88a43c52e5390bbfcaff98fff5dae2c47",
++            "zx-smt156.yaml" to "84c5d775996f7c807de9e27359ba84dd467089cd28cc00fea81928a2800bbd6c",
+             "zx-smt97.yaml" to "376d9fcde08908daf0d7d7f52c4f0cf279ca08247e2fa619d6b69c4d02482eee",
+         )
+         val EXPECTED_UNOFFICIAL_IDS = setOf(
+diff --git a/app/src/test/kotlin/io/panelassistant/android/panelassistant/PanelAssistantChannelCatalogTest.kt b/app/src/test/kotlin/io/panelassistant/android/panelassistant/PanelAssistantChannelCatalogTest.kt
+index 1ecb66a8d..69713b34c 100644
+--- a/app/src/test/kotlin/io/panelassistant/android/panelassistant/PanelAssistantChannelCatalogTest.kt
++++ b/app/src/test/kotlin/io/panelassistant/android/panelassistant/PanelAssistantChannelCatalogTest.kt
+@@ -57,7 +57,7 @@ internal class PanelAssistantChannelCatalogTest : PanelRuntimeRig() {
+         val keys = everyChannel()
+         // The rig must register the channels this exists to guard, or an empty set would pass vacuously.
+         assertTrue("registered only ${keys.size} channels: $keys", keys.size >= 40)
+-        assertTrue(keys.containsAll(listOf("screen", "relay1", "button_led1", "cpu_governor", "room_humidity", "update_paneld")))
++        assertTrue(keys.containsAll(listOf("screen", "relay1", "button_led1", "input1", "input2", "cpu_governor", "room_humidity", "update_paneld")))
+         val undescribed = keys.filter { PanelAssistantChannelCatalog.describe(it) == null }
+         assertEquals("converger channels with no descriptor", emptyList<String>(), undescribed)
+         assertNull(PanelAssistantChannelCatalog.describe("future_leaf"))
+@@ -98,6 +98,12 @@ internal class PanelAssistantChannelCatalogTest : PanelRuntimeRig() {
+         assertEquals(listOf("switch", "relay", "relay", "3", "relay3"), listOf(relay.platform, relay.translationKey, relay.family, relay.index.toString(), relay.uniqueSuffix))
+         val led = described("button_led2")
+         assertEquals(listOf("light", "button_led", "button_led", "2"), listOf(led.platform, led.translationKey, led.family, led.index.toString()))
++        val input = described("input2")
++        assertEquals(
++            listOf("binary_sensor", "input", "input", "2", "input2", "BOOLEAN"),
++            listOf(input.platform, input.translationKey, input.family, input.index.toString(), input.uniqueSuffix, input.kind.name),
++        )
++        assertNull(PanelAssistantChannelCatalog.describe("input0"))
+         assertNull(PanelAssistantChannelCatalog.describe("relay0"))
+     }
+ 
+diff --git a/app/src/test/kotlin/io/panelassistant/android/panelassistant/PanelAssistantTransportContractFixtureTest.kt b/app/src/test/kotlin/io/panelassistant/android/panelassistant/PanelAssistantTransportContractFixtureTest.kt
+index 8276896ea..2f712bce2 100644
+--- a/app/src/test/kotlin/io/panelassistant/android/panelassistant/PanelAssistantTransportContractFixtureTest.kt
++++ b/app/src/test/kotlin/io/panelassistant/android/panelassistant/PanelAssistantTransportContractFixtureTest.kt
+@@ -79,7 +79,7 @@ internal class PanelAssistantTransportContractFixtureTest : PanelRuntimeRig() {
+     fun `every channel descriptor this build describes matches the exported producer fixture`() {
+         val fixture = JSONObject(resource(PRODUCER_FIXTURE))
+         // A numbered family is pinned by the members the fixture names; the rest of the family is the same descriptor.
+-        val family = Regex("^(relay|button_led)[0-9]+$")
++        val family = Regex("^(relay|button_led|input)[0-9]+$")
+         fun sample(key: String) = family.matchEntire(key)?.let { it.groupValues[1] + "1" } ?: key
+         val registered = everyChannel().map(::sample).toSet()
+         val fixtureChannels = fixture.getJSONArray("channelDescriptors").objects().map { it.getString("channel") }
+diff --git a/app/src/test/kotlin/io/panelassistant/android/testsupport/PanelRuntimeRig.kt b/app/src/test/kotlin/io/panelassistant/android/testsupport/PanelRuntimeRig.kt
+index 76c12da03..33fde790f 100644
+--- a/app/src/test/kotlin/io/panelassistant/android/testsupport/PanelRuntimeRig.kt
++++ b/app/src/test/kotlin/io/panelassistant/android/testsupport/PanelRuntimeRig.kt
+@@ -124,7 +124,7 @@ internal abstract class PanelRuntimeRig {
+         val rig = rig(hasCamera = true, hasCht8305 = true)
+         try {
+             rig.core.ensureCapabilityChannels(
+-                Capabilities(zigbeePresent = true, cpuGovernors = true, networkAdb = true, relays = 2, buttonLeds = 1),
++                Capabilities(zigbeePresent = true, cpuGovernors = true, networkAdb = true, relays = 2, buttonLeds = 1, inputs = 2),
+             )
+             return rig.core.stateChannelKeys()
+         } finally {
+diff --git a/app/src/test/resources/panel-assistant-contract/android_producer_v1.json b/app/src/test/resources/panel-assistant-contract/android_producer_v1.json
+index 2d2b782c8..f67d2d739 100644
+--- a/app/src/test/resources/panel-assistant-contract/android_producer_v1.json
++++ b/app/src/test/resources/panel-assistant-contract/android_producer_v1.json
+@@ -730,6 +730,24 @@
+       "family": null,
+       "force_update": true
+     },
++    {
++      "entity_category": null,
++      "unique_suffix": "input1",
++      "max": null,
++      "channel": "input1",
++      "index": 1,
++      "platform": "binary_sensor",
++      "unit": null,
++      "min": null,
++      "options": null,
++      "device_class": null,
++      "translation_key": "input",
++      "step": null,
++      "enabled_default": true,
++      "state_class": null,
++      "family": "input",
++      "force_update": false
++    },
+     {
+       "entity_category": "config",
+       "unique_suffix": "kiosk_lock",

@@ -18,7 +18,7 @@ Sources: vendor documentation (`android13-Smart Home Interface Call.pdf`, the `s
 | `tools/linphone_cfg.py` | Linphone config for a doorbell SIP account and a one-time hand-over to the panel/phone — menu 11, section 5.7 |
 | `bridge/cpp/panel_bridge.cpp` | The same bridge in C++ (native, built on the panel in Termux) — section 4.4 |
 | `tools/zigbee-fw.sh` | Which firmware the Zigbee module runs, update to EmberZNet 7.4.x and Zigbee2MQTT settings — section 4.3.1 |
-| `upstream/panel-assistant/` | A patch for Panel Assistant (SMT156 relays in the app itself), issue and pull-request text, `apply.sh` (build, test, pull request), `setup-sdk.sh` |
+| `upstream/panel-assistant/` | Changes for Panel Assistant, one pull request per interface: relays, IO inputs (+ HA integration), IR keys; RS485 as a proposal; `apply.sh` (build, test, pull request), `setup-sdk.sh` |
 | `bridge/panel_bridge.py`, `bridge/install-termux.sh` | MQTT bridge for Termux on the panel (relays, IO, IR, climate) and its installer — section 4.4 |
 | `i18n/smt156.en.tsv`, `tools/i18n.py` | Script translation: line catalog and the `smt156.sh` build |
 | `README.md`, `README.ru.md` | Documentation in English and Russian |
@@ -341,7 +341,7 @@ A standalone script working through the same bridge (menu 6, port 6638); it need
 
 **C++ variant (temporary, until the relays are in Panel Assistant itself).** `bridge/cpp/panel_bridge.cpp` is the same bridge without Python: its own small MQTT 3.1.1 client and JSON reader, libc only. Settings files, MQTT topics and HA entities are the same, so the variants replace each other. About 2 MB of memory instead of ~25 MB; no Python or paho-mqtt. It is built on the panel itself: the installer puts `clang` into Termux (once) and compiles `~/panel_bridge/panel_bridge`; autostart is the same Termux:Boot. Choose it with the question in item 7 → 1, switch back and forth in 7 → 5 (the variant is kept in `~/panel_bridge/variant`). By hand: `bash /sdcard/panel_bridge/install-termux.sh --cpp` (or `--python`). On the PC the bridge is tested against a mock MQTT broker and faked hardware (gcc and clang, with ThreadSanitizer and UBSan); not yet on the panel.
 
-To have the relays right in Panel Assistant, `upstream/panel-assistant/` holds a patch for the app, the issue text and the pull-request description — see the README there.
+To have the relays, the IO inputs and the IR keys right in Panel Assistant, `upstream/panel-assistant/` holds one change per pull request for the app (and the HA integration), the texts to send, and an RS485 proposal — see the README there.
 
 ```json
 {"BROKER": "192.168.1.10", "PORT": 1883, "USER": "panel", "PASSWORD": "…",

@@ -19,7 +19,7 @@
 | `bridge/panel_bridge.py`, `bridge/install-termux.sh` | MQTT-мост для Termux на панели (реле, IO, ИК, климат) и его установщик — раздел 4.4 |
 | `bridge/cpp/panel_bridge.cpp` | Тот же мост на C++ (нативный, собирается на панели в Termux) — раздел 4.4 |
 | `tools/zigbee-fw.sh` | Какая прошивка в Zigbee-модуле, обновление до EmberZNet 7.4.x и настройки Zigbee2MQTT — раздел 4.3.1 |
-| `upstream/panel-assistant/` | Патч для Panel Assistant (реле SMT156 в самом приложении), текст issue и pull request, `apply.sh` (сборка, тесты, pull request), `setup-sdk.sh` |
+| `upstream/panel-assistant/` | Изменения для Panel Assistant, по pull request на интерфейс: реле, входы IO (+ интеграция HA), кнопки ИК; RS485 — предложение; `apply.sh` (сборка, тесты, pull request), `setup-sdk.sh` |
 | `i18n/smt156.en.tsv`, `tools/i18n.py` | Перевод скрипта: каталог строк и сборка `smt156.sh` |
 | `README.ru.md`, `README.md` | Документация на русском и английском |
 
@@ -341,7 +341,7 @@ openocd -f interface/cmsis-dap.cfg -f target/efm32s2.cfg -c "init; dump_image ef
 
 **Вариант на C++ (временный, до реле в самом Panel Assistant).** `bridge/cpp/panel_bridge.cpp` — тот же мост без Python: свой небольшой клиент MQTT 3.1.1 и чтение JSON, только libc. Файлы настроек, топики MQTT и сущности в HA те же, поэтому варианты взаимозаменяемы. Памяти ~2 МБ вместо ~25 МБ, Python и paho-mqtt не нужны. Собирается на самой панели: установщик ставит в Termux `clang` (один раз) и компилирует `~/panel_bridge/panel_bridge`; автозапуск — тот же Termux:Boot. Выбор — вопросом в пункте 7 → 1, переключение туда и обратно — в 7 → 5 (вариант запоминается в `~/panel_bridge/variant`). Вручную: `bash /sdcard/panel_bridge/install-termux.sh --cpp` (или `--python`). На ПК мост проверен с имитацией MQTT-брокера и оборудования (gcc и clang, с ThreadSanitizer и UBSan); на панели — пока нет.
 
-Чтобы реле были прямо в Panel Assistant, в `upstream/panel-assistant/` лежит патч для приложения, текст issue и описание pull request — см. README там.
+Чтобы реле, входы IO и кнопки ИК были прямо в Panel Assistant, в `upstream/panel-assistant/` лежат изменения по одному pull request для приложения (и интеграции HA), тексты для отправки и предложение по RS485 — см. README там.
 
 ```json
 {"BROKER": "192.168.1.10", "PORT": 1883, "USER": "panel", "PASSWORD": "…",
