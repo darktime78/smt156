@@ -19,7 +19,7 @@
 | `bridge/panel_bridge.py`, `bridge/install-termux.sh` | MQTT-мост для Termux на панели (реле, IO, ИК, климат) и его установщик — раздел 4.4 |
 | `bridge/cpp/panel_bridge.cpp` | Тот же мост на C++ (нативный, собирается на панели в Termux) — раздел 4.4 |
 | `tools/zigbee-fw.sh` | Какая прошивка в Zigbee-модуле, обновление до EmberZNet 7.4.x и настройки Zigbee2MQTT — раздел 4.3.1 |
-| `upstream/panel-assistant/` | Патч для Panel Assistant (реле SMT156 в самом приложении), текст issue и pull request, `apply.sh` |
+| `upstream/panel-assistant/` | Патч для Panel Assistant (реле SMT156 в самом приложении), текст issue и pull request, `apply.sh` (сборка, тесты, pull request), `setup-sdk.sh` |
 | `i18n/smt156.en.tsv`, `tools/i18n.py` | Перевод скрипта: каталог строк и сборка `smt156.sh` |
 | `README.ru.md`, `README.md` | Документация на русском и английском |
 

@@ -18,7 +18,7 @@ Sources: vendor documentation (`android13-Smart Home Interface Call.pdf`, the `s
 | `tools/linphone_cfg.py` | Linphone config for a doorbell SIP account and a one-time hand-over to the panel/phone — menu 11, section 5.7 |
 | `bridge/cpp/panel_bridge.cpp` | The same bridge in C++ (native, built on the panel in Termux) — section 4.4 |
 | `tools/zigbee-fw.sh` | Which firmware the Zigbee module runs, update to EmberZNet 7.4.x and Zigbee2MQTT settings — section 4.3.1 |
-| `upstream/panel-assistant/` | A patch for Panel Assistant (SMT156 relays in the app itself), issue and pull-request text, `apply.sh` |
+| `upstream/panel-assistant/` | A patch for Panel Assistant (SMT156 relays in the app itself), issue and pull-request text, `apply.sh` (build, test, pull request), `setup-sdk.sh` |
 | `bridge/panel_bridge.py`, `bridge/install-termux.sh` | MQTT bridge for Termux on the panel (relays, IO, IR, climate) and its installer — section 4.4 |
 | `i18n/smt156.en.tsv`, `tools/i18n.py` | Script translation: line catalog and the `smt156.sh` build |
 | `README.md`, `README.ru.md` | Documentation in English and Russian |

@@ -54,13 +54,13 @@ index 93592364f..f6812d2e2 100644
  // Read: cmd 0x80000000, and the ioctl return value is the state. The node is world read-write on the
  // panels that have it, so no root or helper is needed. Written from the protocol an owner documented;
 diff --git a/app/src/main/kotlin/io/panelassistant/android/control/RelayController.kt b/app/src/main/kotlin/io/panelassistant/android/control/RelayController.kt
-index f149fa29f..50b843dae 100644
+index 0a3d19189..addb884ee 100644
 --- a/app/src/main/kotlin/io/panelassistant/android/control/RelayController.kt
 +++ b/app/src/main/kotlin/io/panelassistant/android/control/RelayController.kt
-@@ -61,7 +61,7 @@ class RelayController(
-     private val ledBase: Int? = profile.buttonLedGpioBase
-     // Physical relays the profile declares. Discovery never offers a node above it.
-     private val relayCap: Int? = profile.relayCount
+@@ -65,7 +65,7 @@ class RelayController(
+     // Profiles without su (`su_form: none`, `app_can_su: false`) have no privileged write route, so
+     // sysfs relays on them are direct-only and never fall back to helper discovery or root writes.
+     private val directOnlySysfs: Boolean = !profile.appCanSu && profile.suForm == SuForm.NONE
 -    // Relays on the vendor /dev/gpio_control ioctl (SMT97T), relay 1 first. Exclusive with relay classes.
 +    // Relays on the vendor /dev/gpio_control ioctl (SMT97T, ZX-SMT156), relay 1 first. Exclusive with relay classes.
      // Driven only on the reviewed board whose live build string names it, whatever profile declares them.
@@ -265,10 +265,10 @@ index 000000000..6c8691397
 +    }
 +}
 diff --git a/app/src/test/kotlin/io/panelassistant/android/device/profile/BundledProfileParityTest.kt b/app/src/test/kotlin/io/panelassistant/android/device/profile/BundledProfileParityTest.kt
-index 88621a3d6..e0e64ddb3 100644
+index b2c0445bc..68d5bfef5 100644
 --- a/app/src/test/kotlin/io/panelassistant/android/device/profile/BundledProfileParityTest.kt
 +++ b/app/src/test/kotlin/io/panelassistant/android/device/profile/BundledProfileParityTest.kt
-@@ -1096,7 +1096,7 @@ class BundledProfileParityTest {
+@@ -1098,7 +1098,7 @@ class BundledProfileParityTest {
              "smt1019.yaml" to "ccf23e819f3e5eea79a5f7efab3bfd38331cedfd40b6185f3ced915b4ac845a1",
              "tpa10.yaml" to "0d7fabc9fff76e7949c4575aec7b75a6e73facf44ac98af928c2ff06280c4d75",
              "wf1589t.yaml" to "d899f9fce75bcd5dc55f10a546896a0164642ba3e4b93aec0300bbb217bfd0a2",
