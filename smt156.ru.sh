@@ -24,7 +24,7 @@
 # =============================================================================
 set -uo pipefail
 
-VERSION="3.13"
+VERSION="3.14"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # --- язык интерфейса: --lang ru|en, SMT156_LANG или локаль системы ($LANG)
 THIS_LANG=ru

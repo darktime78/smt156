@@ -10,7 +10,7 @@ Follows #236 and the dry-contact pull request (FILL: #number). As agreed in #236
 - Limitation text: the keys reach Home Assistant only while the accessibility service is enabled.
 - `ZxSmt156IrTest`: every key is a named input of `fdd70030.pwm` (no node, no grab, unique codes, at most 32), the profile validates, keys from the receiver reach the button bus once per press, and the same codes from another device do not. Profile hash pin updated.
 
-**Keys.** FILL: every key the receiver declares (`getevent -p`) that the key layout names — N keys — or only the keys of the remote shipped with the panel, pressed during capture.
+**Keys.** FILL: every key the receiver declares (`getevent -p`: ENTER, HOME, UP, LEFT, RIGHT, DOWN, VOLUMEDOWN, VOLUMEUP, POWER, MENU, WAKEUP, BACK, PLAYPAUSE, TEXT) that the key layout names — N keys. POWER and WAKEUP are left out on purpose: the window policy consumes them before the accessibility service, so a mapping would never fire; Android keeps handling them as before. Keys the layout does not name (FILL, e.g. KEY_TEXT) are dropped by Android and cannot be mapped.
 
 **Testing.**
 

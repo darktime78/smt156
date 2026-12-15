@@ -7,7 +7,8 @@
 # (the key layout file Android uses for that device), then writes them into
 # app/src/main/assets/device-profiles/zx-smt156.yaml of the Panel Assistant checkout as named Android
 # inputs (input.evdev_buttons with device_name), adds the input.android-keys driver, raises the profile
-# version, updates the profile hash pin and copies ZxSmt156IrTest.kt into the tests.
+# version, updates the profile hash pin and copies ZxSmt156IrTest.kt into the tests. Keys Android keeps
+# for itself (POWER, WAKEUP, SLEEP) are left out: they never reach the accessibility service.
 #
 #   --pressed N  instead of every declared key, only the keys you press on your remote during N seconds
 #                (needed when the receiver declares more than 32 keys, the profile limit)
@@ -25,7 +26,7 @@ while (($#)); do
     --pressed) pressed="$2"; shift ;;
     --dry-run) dry=1 ;;
     --serial) adb=(adb -s "$2"); shift ;;
-    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option $1"; exit 2 ;;
   esac
   shift
@@ -100,10 +101,16 @@ if pressed:
     codes = seen
     if not codes:
         sys.exit("No key presses were seen.")
-mapped = [(c, layout[c]) for c in codes if c in layout and 1 <= c <= 767]
+# Android's window policy consumes these before the accessibility service sees any key event,
+# so a mapping for them would never fire.
+SYSTEM_ONLY = {"POWER", "WAKEUP", "SLEEP", "SOFT_SLEEP"}
+mapped = [(c, layout[c]) for c in codes if c in layout and layout[c] not in SYSTEM_ONLY and 1 <= c <= 767]
 skipped = [c for c in codes if c not in layout]
+system = [f"{c} ({layout[c]})" for c in codes if layout.get(c) in SYSTEM_ONLY]
 if skipped:
     print("# not in the key layout, Android drops them: " + " ".join(map(str, skipped)), file=sys.stderr)
+if system:
+    print("# left out, Android keeps them for itself: " + ", ".join(system), file=sys.stderr)
 if not mapped:
     sys.exit("No key of the receiver has an Android key name.")
 if len(mapped) > 32:
